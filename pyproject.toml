@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=70.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "packng"
+version = "0.1.0"
+description = "Lossless multi-scene layered image archiver, open container format, and interactive viewer."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "numpy>=2.0",
+    "pillow>=10.0",
+    "opencv-python>=4.10",
+    "networkx>=3.0",
+    "orjson>=3.10",
+    "backports.zstd>=1.0; python_version < '3.14'",
+]
+
+[project.optional-dependencies]
+viewer = [
+    "PySide6>=6.7",
+]
+dev = [
+    "pytest>=8.0",
+    "isort>=5.13",
+]
+
+[project.scripts]
+packng = "packng.cli:main"
+packng-view = "packng.viewer.launcher:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.isort]
+profile = "black"
+line_length = 88
+known_first_party = ["packng"]

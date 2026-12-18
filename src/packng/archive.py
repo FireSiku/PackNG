@@ -1,0 +1,1436 @@
+"""PackNG .packng archive reader, writer, verifier, batch packer, and ORA exporter."""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from types import TracebackType
+from typing import TYPE_CHECKING
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from packng import __version__
+from packng.codecs import (
+    CompactDecodedLayer,
+    ZstfEncodeOptions,
+    compact_pixels_to_rgba_layer,
+    decode_png_layer,
+    decode_zstf,
+    decode_zstf_compact,
+    encode_png_layer,
+    encode_zstf,
+)
+
+if TYPE_CHECKING:
+    from packng.analyzer import (
+        FactorizedScene,
+        RawLayerPatch,
+        ScannedVariantInfo,
+        SceneInput,
+        SceneScanResult,
+    )
+from packng.io_image import (
+    SUPPORTED_EXTENSIONS,
+    compute_pixel_sha256,
+    convert_canvas_to_export_mode,
+    deduplicate_metadata,
+    discover_images,
+    natural_sort_key,
+    remap_output_path,
+    save_variant_image,
+)
+from packng.models import (
+    FORMAT_MAGIC,
+    FORMAT_VERSION,
+    ArchiveManifest,
+    BatchItemResult,
+    CanvasSpec,
+    ControlGroup,
+    LayerMode,
+    LayerSpec,
+    PackConfig,
+    PackProgress,
+    PackStats,
+    ProgressMonitor,
+    SceneSpec,
+    UnpackConfig,
+    VariantSpec,
+)
+
+logger = logging.getLogger(__name__)
+
+_STREAM_ZIP_SCENE_WINDOW: int = 5
+
+
+@dataclass(frozen=True, slots=True)
+class _EncodedLayerResult:
+    spec: LayerSpec
+    payload: bytes
+    mask_payload: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class _EncodedSceneBundle:
+    scene_id: str
+    label: str
+    canvas: CanvasSpec
+    encoded_base: _EncodedLayerResult
+    encoded_deltas: tuple[_EncodedLayerResult, ...]
+    variants: tuple[ScannedVariantInfo, ...]
+    variant_layer_ids: tuple[tuple[str, ...], ...]
+    controls: tuple[ControlGroup, ...]
+    thumb_bytes: bytes | None
+
+
+class _StreamingArchiveWriter:
+    """Sliding-window ZIP writer keeping at most ``window_size`` encoded scenes in RAM.
+
+    Scenes 1..window_size remain buffered in memory. When scene ``window_size + 1``
+    arrives, the oldest buffered scene is flushed to the on-disk ZIP archive and
+    released from memory, keeping peak payload RAM bounded on large multi-scene sets.
+    """
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        scene_count: int,
+        window_size: int = _STREAM_ZIP_SCENE_WINDOW,
+    ) -> None:
+        if window_size < 1:
+            raise ValueError(f"window_size must be >= 1, got {window_size}")
+        self._tmp_path = tmp_path
+        self._window_size = window_size
+        self._zf: zipfile.ZipFile | None = None
+        self._buffer: deque[tuple[int, list[tuple[str, bytes]]]] = deque()
+        self._blob_store: dict[str, bytes] = {}
+        self._scene_specs: list[SceneSpec | None] = [None] * scene_count
+        self._thumb_bytes: bytes | None = None
+        self._flushed_scene_indices: list[int] = []
+
+    def __enter__(self) -> _StreamingArchiveWriter:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @property
+    def buffered_scene_indices(self) -> tuple[int, ...]:
+        """Return scene indices currently buffered in memory in FIFO order."""
+        return tuple(idx for idx, _ in self._buffer)
+
+    @property
+    def flushed_scene_indices(self) -> tuple[int, ...]:
+        """Return scene indices already flushed to disk before finalization."""
+        return tuple(self._flushed_scene_indices)
+
+    @property
+    def is_disk_open(self) -> bool:
+        """Return True once the underlying temporary ZIP handle has been opened."""
+        return self._zf is not None
+
+    def add_scene(self, scene_idx: int, bundle: _EncodedSceneBundle) -> None:
+        """Register an encoded scene and flush the oldest scene if window is exceeded."""
+        if scene_idx == 0 and bundle.thumb_bytes is not None:
+            self._thumb_bytes = bundle.thumb_bytes
+
+        payloads: list[tuple[str, bytes]] = [
+            (bundle.encoded_base.spec.path, bundle.encoded_base.payload)
+        ]
+        for item in bundle.encoded_deltas:
+            payloads.append((item.spec.path, item.payload))
+            if item.spec.mask_path is not None and item.mask_payload is not None:
+                payloads.append((item.spec.mask_path, item.mask_payload))
+
+        variants: list[VariantSpec] = []
+        for v_info, l_ids in zip(bundle.variants, bundle.variant_layer_ids):
+            meta_ref = deduplicate_metadata(v_info.raw_metadata, self._blob_store)
+            variants.append(
+                VariantSpec(
+                    variant_id=v_info.variant_id,
+                    relative_path=v_info.relative_path,
+                    source_format=v_info.source_format,
+                    export_mode=v_info.export_mode,
+                    mtime_ns=v_info.mtime_ns,
+                    pixel_sha256=v_info.pixel_sha256,
+                    layer_ids=l_ids,
+                    metadata=meta_ref,
+                    source_bytes=v_info.file_size,
+                )
+            )
+
+        self._scene_specs[scene_idx] = SceneSpec(
+            scene_id=bundle.scene_id,
+            label=bundle.label,
+            canvas=bundle.canvas,
+            base_layer=bundle.encoded_base.spec,
+            layers=tuple(item.spec for item in bundle.encoded_deltas),
+            variants=tuple(variants),
+            controls=bundle.controls,
+        )
+        self._buffer.append((scene_idx, payloads))
+        if len(self._buffer) > self._window_size:
+            self._flush_oldest()
+
+    def finalize(self) -> ArchiveManifest:
+        """Drain remaining buffered scenes, write metadata and manifest, and close."""
+        ordered_specs: list[SceneSpec] = []
+        for spec in self._scene_specs:
+            if spec is None:
+                raise RuntimeError("Cannot finalize archive with missing scene specs")
+            ordered_specs.append(spec)
+
+        metadata_blobs_map = {
+            sha_hex: f"meta/{sha_hex}.bin" for sha_hex in sorted(self._blob_store)
+        }
+        manifest = ArchiveManifest(
+            format_version=FORMAT_VERSION,
+            created_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            generator=f"packng/{__version__}",
+            scenes=tuple(ordered_specs),
+            metadata_blobs=metadata_blobs_map,
+        )
+
+        if self._zf is None:
+            zf = self._ensure_zip_open()
+            zf.writestr("manifest.json", manifest.to_json_bytes())
+            self._write_aux_entries(zf, metadata_blobs_map)
+            self._drain_buffer(zf)
+        else:
+            zf = self._zf
+            self._drain_buffer(zf)
+            self._write_aux_entries(zf, metadata_blobs_map)
+            zf.writestr("manifest.json", manifest.to_json_bytes())
+
+        self.close()
+        return manifest
+
+    def close(self) -> None:
+        """Close the open ZIP handle if active and drop buffered references."""
+        if self._zf is not None:
+            self._zf.close()
+            self._zf = None
+        self._buffer.clear()
+
+    def _write_aux_entries(
+        self, zf: zipfile.ZipFile, metadata_blobs_map: dict[str, str]
+    ) -> None:
+        if self._thumb_bytes is not None:
+            zf.writestr("thumbnail.png", self._thumb_bytes)
+        for sha_hex, zip_rel in metadata_blobs_map.items():
+            zf.writestr(zip_rel, self._blob_store[sha_hex])
+
+    def _drain_buffer(self, zf: zipfile.ZipFile) -> None:
+        while self._buffer:
+            _, payloads = self._buffer.popleft()
+            for entry_path, data in payloads:
+                zf.writestr(entry_path, data)
+
+    def _ensure_zip_open(self) -> zipfile.ZipFile:
+        if self._zf is None:
+            self._tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            self._zf = zipfile.ZipFile(
+                self._tmp_path,
+                mode="w",
+                compression=zipfile.ZIP_STORED,
+                allowZip64=True,
+            )
+            self._zf.writestr("PACKNG_FORMAT", FORMAT_MAGIC)
+        return self._zf
+
+    def _flush_oldest(self) -> None:
+        zf = self._ensure_zip_open()
+        oldest_idx, payloads = self._buffer.popleft()
+        for entry_path, data in payloads:
+            zf.writestr(entry_path, data)
+        self._flushed_scene_indices.append(oldest_idx)
+
+
+class PackngArchive:
+    """Random-access reader and verifier for .packng archives."""
+
+    def __init__(self, archive_path: Path) -> None:
+        """Open and validate a .packng archive.
+
+        Args:
+            archive_path: Path to the .packng file.
+
+        Raises:
+            FileNotFoundError: If the archive file does not exist.
+            ValueError: If the file is not a valid PackNG v1 archive.
+        """
+        self.path = archive_path.resolve()
+        if not self.path.exists():
+            raise FileNotFoundError(f"Archive not found: {archive_path}")
+        self._zip = zipfile.ZipFile(self.path, mode="r")
+        try:
+            self.manifest = self._read_and_validate_manifest()
+        except Exception:
+            self._zip.close()
+            raise
+        self._blob_cache: dict[str, bytes] | None = None
+
+    def __enter__(self) -> PackngArchive:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying ZIP file handle."""
+        self._zip.close()
+
+    def read_thumbnail(self) -> bytes | None:
+        """Return raw PNG bytes of thumbnail.png if present in the archive."""
+        try:
+            return self._zip.read("thumbnail.png")
+        except KeyError:
+            return None
+
+    def load_metadata_blobs(self) -> dict[str, bytes]:
+        """Load and cache all deduplicated binary metadata blobs from meta/."""
+        if self._blob_cache is None:
+            blobs: dict[str, bytes] = {}
+            for sha_hex, zip_path in self.manifest.metadata_blobs.items():
+                blobs[sha_hex] = self._zip.read(zip_path)
+            self._blob_cache = blobs
+        return self._blob_cache
+
+    def read_layer_payloads(self, layer: LayerSpec) -> tuple[bytes, bytes | None]:
+        """Read raw compressed payload bytes for a layer without decoding.
+
+        Safe to call sequentially on the main thread before parallel worker decoding.
+
+        Args:
+            layer: LayerSpec inside this archive.
+
+        Returns:
+            Tuple of (primary_payload_bytes, optional_mask_payload_bytes).
+        """
+        payload = self._zip.read(layer.path)
+        mask_bytes = (
+            self._zip.read(layer.mask_path) if layer.mask_path is not None else None
+        )
+        return payload, mask_bytes
+
+    def decode_layer(self, layer: LayerSpec) -> tuple[np.ndarray, np.ndarray | None]:
+        """Decode a single physical layer payload to pixels and optional mask.
+
+        Args:
+            layer: LayerSpec from a SceneSpec inside this archive.
+
+        Returns:
+            Tuple of (pixels uint8 array (H, W, C), optional boolean mask (H, W)).
+
+        Raises:
+            ValueError: If the layer codec or payload is invalid.
+        """
+        payload = self._zip.read(layer.path)
+        if layer.codec == "zstd-filtered":
+            pixels, mask = decode_zstf(payload)
+        elif layer.codec == "png":
+            mask_bytes = (
+                self._zip.read(layer.mask_path) if layer.mask_path is not None else None
+            )
+            pixels, mask = decode_png_layer(payload, mask_bytes, layer.mode)
+        else:
+            raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
+
+        expected_shape = (layer.bbox.height, layer.bbox.width)
+        if pixels.shape[:2] != expected_shape:
+            raise ValueError(
+                f"Layer {layer.layer_id} decoded shape {pixels.shape[:2]} "
+                f"mismatches bbox {expected_shape}"
+            )
+        return pixels, mask
+
+    def reconstruct_variant(self, scene_idx: int, variant_idx: int) -> np.ndarray:
+        """Reconstruct a single variant canvas in internal storage channel format.
+
+        Args:
+            scene_idx: Zero-based scene index inside manifest.scenes.
+            variant_idx: Zero-based variant index inside scene.variants.
+
+        Returns:
+            Contiguous uint8 array of shape (H, W, storage_channels).
+        """
+        scene = self.manifest.scenes[scene_idx]
+        variant = scene.variants[variant_idx]
+        layer_map = scene.layer_map()
+
+        base_pixels, _ = self.decode_layer(scene.base_layer)
+        canvas = base_pixels.copy()
+
+        ordered_layers = sorted(
+            (layer_map[lid] for lid in variant.layer_ids),
+            key=lambda item: item.z_order,
+        )
+        for layer in ordered_layers:
+            patch, mask = self.decode_layer(layer)
+            apply_layer_to_canvas(canvas, layer, patch, mask)
+
+        return canvas
+
+    def verify_all(self, monitor: ProgressMonitor | None = None) -> int:
+        """Verify 100% SHA-256 pixel integrity for every variant across all scenes.
+
+        Uses parallel compact decoding and parallel per-variant compositing/hashing
+        while preserving exact bit-for-bit SHA-256 verification.
+
+        Args:
+            monitor: Optional ProgressMonitor for dual-bar progress and cancellation.
+
+        Returns:
+            Total number of verified variants.
+
+        Raises:
+            ValueError: If any variant's reconstructed pixels fail SHA-256 check.
+            PackCancelledError: If cancellation was requested via ``monitor``.
+        """
+        verified = 0
+        total_variants = max(1, self.manifest.total_variants)
+
+        def _emit_verify(msg: str) -> None:
+            if monitor is None:
+                return
+            frac = min(1.0, verified / total_variants)
+            monitor.emit(
+                PackProgress(
+                    overall_done=900 + int(frac * 100),
+                    overall_total=1000,
+                    step_done=verified,
+                    step_total=total_variants,
+                    phase="Verifying SHA-256 Integrity",
+                    message=msg,
+                )
+            )
+
+        _emit_verify(f"Verifying {total_variants} variant(s) across {len(self.manifest.scenes)} scene(s)...")
+        max_workers = max(1, min(16, os.cpu_count() or 1))
+        small_scenes = [
+            sc
+            for sc in self.manifest.scenes
+            if len(sc.variants) <= 2 and len(sc.layers) <= 2
+        ]
+        large_scenes = [
+            sc
+            for sc in self.manifest.scenes
+            if not (len(sc.variants) <= 2 and len(sc.layers) <= 2)
+        ]
+
+        if len(small_scenes) > 2 and max_workers > 1:
+            batch_workers = min(max_workers, len(small_scenes))
+            with ThreadPoolExecutor(max_workers=batch_workers) as pool:
+                for start in range(0, len(small_scenes), batch_workers):
+                    if monitor is not None:
+                        monitor.check_cancelled()
+                    batch = small_scenes[start : start + batch_workers]
+                    raw_batch = [
+                        (
+                            sc,
+                            self.read_layer_payloads(sc.base_layer),
+                            [
+                                (lyr, *self.read_layer_payloads(lyr))
+                                for lyr in sc.layers
+                            ],
+                        )
+                        for sc in batch
+                    ]
+                    for count_v in pool.map(_verify_small_scene_payloads, raw_batch):
+                        verified += count_v
+                    _emit_verify(f"Verified {verified}/{total_variants} variants")
+        else:
+            large_scenes = list(self.manifest.scenes)
+
+        for scene in large_scenes:
+            if monitor is not None:
+                monitor.check_cancelled()
+            base_pixels, _ = self.decode_layer(scene.base_layer)
+            canvas_w = scene.canvas.width
+            canvas_h = scene.canvas.height
+            if base_pixels.shape[2] == 4:
+                base_rgba = np.ascontiguousarray(base_pixels)
+            else:
+                base_rgba = np.empty((canvas_h, canvas_w, 4), dtype=np.uint8)
+                base_rgba[:, :, :3] = base_pixels
+                base_rgba[:, :, 3] = 255
+
+            layer_map = scene.layer_map()
+            raw_items = [
+                (layer, *self.read_layer_payloads(layer)) for layer in scene.layers
+            ]
+
+            def _decode_compact_item(
+                item: tuple[LayerSpec, bytes, bytes | None],
+            ) -> tuple[str, CompactDecodedLayer]:
+                lyr, payload, mask_bytes = item
+                if lyr.codec == "zstd-filtered":
+                    compact = decode_zstf_compact(
+                        payload, lyr.bbox.x, lyr.bbox.y, canvas_w, canvas_h
+                    )
+                elif lyr.codec == "png":
+                    pix, msk = decode_png_layer(payload, mask_bytes, lyr.mode)
+                    compact = compact_pixels_to_rgba_layer(
+                        pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
+                    )
+                else:
+                    raise ValueError(f"Unsupported layer codec: {lyr.codec!r}")
+                if (compact.height, compact.width) != (lyr.bbox.height, lyr.bbox.width):
+                    raise ValueError(
+                        f"Layer {lyr.layer_id} decoded shape "
+                        f"{(compact.height, compact.width)} mismatches bbox "
+                        f"{(lyr.bbox.height, lyr.bbox.width)}"
+                    )
+                return lyr.layer_id, compact
+
+            if len(raw_items) <= 2 or max_workers <= 1:
+                decoded_layers = dict(_decode_compact_item(it) for it in raw_items)
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(max_workers, len(raw_items))
+                ) as pool:
+                    decoded_layers = dict(pool.map(_decode_compact_item, raw_items))
+
+            def _verify_variant(variant: VariantSpec) -> None:
+                canvas = base_rgba.copy()
+                canvas_u32 = canvas.view(np.uint32).ravel()
+                ordered = sorted(
+                    (layer_map[lid] for lid in variant.layer_ids),
+                    key=lambda item: item.z_order,
+                )
+                for lyr in ordered:
+                    _apply_compact_layer_to_rgba(
+                        canvas, canvas_u32, lyr, decoded_layers[lyr.layer_id]
+                    )
+                export_arr = convert_canvas_to_export_mode(canvas, variant.export_mode)
+                digest = compute_pixel_sha256(export_arr)
+                if digest != variant.pixel_sha256:
+                    raise ValueError(
+                        f"SHA-256 mismatch in scene {scene.scene_id} variant "
+                        f"{variant.variant_id} ({variant.relative_path}): "
+                        f"expected {variant.pixel_sha256}, got {digest}"
+                    )
+
+            if len(scene.variants) <= 2 or max_workers <= 1:
+                for variant in scene.variants:
+                    _verify_variant(variant)
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(max_workers, len(scene.variants))
+                ) as pool:
+                    for _ in pool.map(_verify_variant, scene.variants):
+                        pass
+            verified += len(scene.variants)
+            _emit_verify(
+                f"Verified {scene.label} ({verified}/{total_variants} variants)"
+            )
+        return verified
+
+    def _read_and_validate_manifest(self) -> ArchiveManifest:
+        names = self._zip.namelist()
+        if not names or names[0] != "PACKNG_FORMAT":
+            raise ValueError(
+                f"Invalid PackNG archive {self.path}: missing leading PACKNG_FORMAT entry"
+            )
+        magic = self._zip.read("PACKNG_FORMAT")
+        if magic != FORMAT_MAGIC:
+            raise ValueError(
+                f"Unsupported PackNG magic header in {self.path}: {magic!r}"
+            )
+        if "manifest.json" not in names:
+            raise ValueError(f"Missing manifest.json in {self.path}")
+        return ArchiveManifest.from_json_bytes(self._zip.read("manifest.json"))
+
+
+def _apply_compact_layer_to_rgba(
+    canvas: np.ndarray,
+    canvas_u32: np.ndarray,
+    layer: LayerSpec,
+    entry: CompactDecodedLayer,
+) -> None:
+    if entry.flat_indices is not None and entry.sparse_rgba_u32 is not None:
+        if entry.flat_indices.size > 0:
+            canvas_u32[entry.flat_indices] = entry.sparse_rgba_u32
+        return
+    if entry.rgba_pixels is None:
+        return
+    bbox = layer.bbox
+    region = canvas[bbox.y : bbox.y + bbox.height, bbox.x : bbox.x + bbox.width]
+    if layer.mode == "opaque" or entry.mask is None:
+        region[:, :, :] = entry.rgba_pixels
+        return
+    cv2.copyTo(entry.rgba_pixels, entry.mask.view(np.uint8), region)
+
+
+def apply_layer_to_canvas(
+    canvas: np.ndarray,
+    layer: LayerSpec,
+    patch: np.ndarray,
+    mask: np.ndarray | None,
+) -> None:
+    """Apply a decoded physical layer onto canvas in-place per SPEC.md Section 3.
+
+    Args:
+        canvas: Target mutable uint8 canvas of shape (H, W, C).
+        layer: LayerSpec providing bbox and compositing mode.
+        patch: Decoded uint8 patch array of shape (h, w, C).
+        mask: Optional boolean mask array of shape (h, w).
+
+    Raises:
+        ValueError: If layer mode is incompatible with mask/channels.
+    """
+    bbox = layer.bbox
+    region = canvas[bbox.y : bbox.y + bbox.height, bbox.x : bbox.x + bbox.width]
+    if layer.mode == "opaque":
+        region[:, :, :] = patch
+        return
+    if layer.mode == "masked_copy":
+        if mask is None:
+            raise ValueError(f"Layer {layer.layer_id} requires mask for masked_copy")
+        cv2.copyTo(patch, mask.view(np.uint8), region)
+        return
+    if layer.mode == "alpha_key":
+        if patch.shape[2] != 4:
+            raise ValueError(f"Layer {layer.layer_id} alpha_key requires 4 channels")
+        active_u8 = (patch[:, :, 3] != 0).view(np.uint8)
+        cv2.copyTo(patch, active_u8, region)
+        return
+    raise ValueError(f"Unsupported layer mode: {layer.mode!r}")
+
+
+def pack_inputs(
+    inputs: list[Path],
+    output_path: Path,
+    config: PackConfig | None = None,
+    monitor: ProgressMonitor | None = None,
+) -> PackStats:
+    """Pack input image files or directories into a self-verified .packng archive.
+
+    Args:
+        inputs: List of image files and/or directories to archive.
+        output_path: Destination path for the .packng file.
+        config: Optional PackConfig overriding codec, splitting, and verification.
+        monitor: Optional ProgressMonitor for dual-bar progress and cancellation.
+
+    Returns:
+        PackStats summarizing compression ratio, timing, and any regression warning.
+
+    Raises:
+        RuntimeError: If self-verification fails or fail_on_regression triggers.
+        PackCancelledError: If cancellation was requested via ``monitor``.
+    """
+    t0 = time.perf_counter()
+    from packng.analyzer import curate_and_partition_scenes
+
+    cfg = config if config is not None else PackConfig()
+    if monitor is not None:
+        monitor.emit(
+            PackProgress(
+                overall_done=0,
+                overall_total=1000,
+                step_done=0,
+                step_total=0,
+                phase="Discovering Images",
+                message="Scanning input folders for images...",
+            )
+        )
+    discovered, skipped = discover_images(inputs)
+    if monitor is not None:
+        monitor.emit(
+            PackProgress(
+                overall_done=30,
+                overall_total=1000,
+                step_done=len(discovered),
+                step_total=max(1, len(discovered)),
+                phase="Discovering Images",
+                message=f"Found {len(discovered)} image(s) ({skipped} non-image skipped)",
+            )
+        )
+    scene_pairs, curated = curate_and_partition_scenes(
+        discovered, cfg, monitor=monitor
+    )
+    for dup in curated:
+        logger.info(
+            "Curated %s duplicate: %s (%dx%d) -> kept %s (%dx%d)",
+            dup.reason,
+            dup.skipped_path,
+            dup.skipped_size[0],
+            dup.skipped_size[1],
+            dup.kept_path,
+            dup.kept_size[0],
+            dup.kept_size[1],
+        )
+    source_bytes = sum(img.file_size for s_in, _ in scene_pairs for img in s_in.images)
+
+    workers = (
+        cfg.max_workers
+        if cfg.max_workers is not None
+        else max(1, min(12, os.cpu_count() or 1))
+    )
+    small_idxs = [
+        idx for idx, (s_in, _) in enumerate(scene_pairs) if len(s_in.images) <= 2
+    ]
+    large_idxs = [
+        idx for idx, (s_in, _) in enumerate(scene_pairs) if len(s_in.images) > 2
+    ]
+
+    total_scenes = max(1, len(scene_pairs))
+    total_work = max(1, sum(len(s_in.images) for s_in, _ in scene_pairs))
+    encode_end = 880 if cfg.verify_after_pack else 980
+    encode_span = encode_end - 320
+    completed_work = 0
+    completed_scenes = 0
+
+    def _emit_encode(
+        scene_weight: int,
+        sub_frac: float,
+        step_done: int,
+        step_total: int,
+        msg: str,
+    ) -> None:
+        if monitor is None:
+            return
+        work_pos = completed_work + scene_weight * sub_frac
+        overall = 320 + int(min(1.0, work_pos / total_work) * encode_span)
+        monitor.emit(
+            PackProgress(
+                overall_done=overall,
+                overall_total=1000,
+                step_done=step_done,
+                step_total=step_total,
+                phase="Encoding Scenes",
+                message=msg,
+            )
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    try:
+        with _StreamingArchiveWriter(
+            tmp_path,
+            scene_count=len(scene_pairs),
+            window_size=_STREAM_ZIP_SCENE_WINDOW,
+        ) as writer:
+            if len(small_idxs) > 1 and workers > 1:
+                pool_workers = (
+                    min(8, workers, len(small_idxs))
+                    if cfg.codec == "zstd-filtered" and cfg.compression_level >= 10
+                    else min(workers, len(small_idxs))
+                )
+                nested_cfg = replace(cfg, zstd_workers=1, max_workers=1)
+                small_total = len(small_idxs)
+                small_done = 0
+                with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+                    for start in range(0, len(small_idxs), pool_workers):
+                        if monitor is not None:
+                            monitor.check_cancelled()
+                        batch = small_idxs[start : start + pool_workers]
+                        _emit_encode(
+                            0,
+                            0.0,
+                            small_done,
+                            small_total,
+                            f"Encoding small scenes {small_done + 1}..{min(small_total, small_done + len(batch))}/{small_total}...",
+                        )
+                        futures = [
+                            pool.submit(
+                                _factorize_and_encode_scene,
+                                s_idx,
+                                scene_pairs[s_idx][0],
+                                scene_pairs[s_idx][1],
+                                nested_cfg,
+                            )
+                            for s_idx in batch
+                        ]
+                        for s_idx, fut in zip(batch, futures):
+                            bundle = fut.result()
+                            s_weight = len(scene_pairs[s_idx][0].images)
+                            scene_pairs[s_idx] = (scene_pairs[s_idx][0], None)
+                            writer.add_scene(s_idx, bundle)
+                            completed_work += s_weight
+                            completed_scenes += 1
+                            small_done += 1
+                        _emit_encode(
+                            0,
+                            0.0,
+                            small_done,
+                            small_total,
+                            f"Encoded {completed_scenes}/{total_scenes} scene(s)",
+                        )
+            else:
+                for s_idx in small_idxs:
+                    if monitor is not None:
+                        monitor.check_cancelled()
+                    s_input, pre_scan = scene_pairs[s_idx]
+                    _emit_encode(
+                        0,
+                        0.0,
+                        completed_scenes,
+                        total_scenes,
+                        f"Encoding scene {completed_scenes + 1}/{total_scenes} ({s_input.label})...",
+                    )
+                    bundle = _factorize_and_encode_scene(s_idx, s_input, pre_scan, cfg)
+                    scene_pairs[s_idx] = (s_input, None)
+                    writer.add_scene(s_idx, bundle)
+                    completed_work += len(s_input.images)
+                    completed_scenes += 1
+
+            for s_idx in large_idxs:
+                if monitor is not None:
+                    monitor.check_cancelled()
+                s_input, pre_scan = scene_pairs[s_idx]
+                s_weight = len(s_input.images)
+                scene_num = completed_scenes + 1
+                _emit_encode(
+                    s_weight,
+                    0.0,
+                    0,
+                    0,
+                    f"Factorizing scene {scene_num}/{total_scenes} ({s_input.label}, {s_weight} variants)...",
+                )
+
+                def _on_layer(
+                    done_l: int,
+                    total_l: int,
+                    lbl: str = s_input.label,
+                    s_num: int = scene_num,
+                    weight: int = s_weight,
+                ) -> None:
+                    _emit_encode(
+                        weight,
+                        0.3 + 0.7 * (done_l / max(1, total_l)),
+                        done_l,
+                        total_l,
+                        f"Scene {s_num}/{total_scenes} ({lbl}): encoding layer {done_l}/{total_l}",
+                    )
+
+                layer_cb = _on_layer if monitor is not None else None
+                bundle = _factorize_and_encode_scene(
+                    s_idx, s_input, pre_scan, cfg, on_layer=layer_cb
+                )
+                scene_pairs[s_idx] = (s_input, None)
+                writer.add_scene(s_idx, bundle)
+                completed_work += s_weight
+                completed_scenes += 1
+
+            if monitor is not None:
+                monitor.emit(
+                    PackProgress(
+                        overall_done=encode_end,
+                        overall_total=1000,
+                        step_done=0,
+                        step_total=1,
+                        phase="Writing Archive",
+                        message="Flushing buffered scenes and manifest.json...",
+                    )
+                )
+            manifest = writer.finalize()
+
+        if cfg.verify_after_pack:
+            with PackngArchive(tmp_path) as check:
+                check.verify_all(monitor=monitor)
+
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    if monitor is not None:
+        monitor.emit(
+            PackProgress(
+                overall_done=1000,
+                overall_total=1000,
+                step_done=1,
+                step_total=1,
+                phase="Complete",
+                message=f"Saved {output_path.name}",
+            )
+        )
+
+    archive_bytes = output_path.stat().st_size
+    elapsed = time.perf_counter() - t0
+    regression = archive_bytes >= source_bytes
+    warning_msg: str | None = None
+    if regression:
+        warning_msg = (
+            f"Size regression: archive ({archive_bytes:,} B) >= "
+            f"source ({source_bytes:,} B). Common on small lossy JPEG sets or "
+            f"unrelated images."
+        )
+        logger.warning("%s", warning_msg)
+        if cfg.fail_on_regression:
+            raise RuntimeError(warning_msg)
+
+    return PackStats(
+        scene_count=len(manifest.scenes),
+        variant_count=manifest.total_variants,
+        layer_count=manifest.total_layers,
+        skipped_non_images=skipped,
+        source_bytes=source_bytes,
+        archive_bytes=archive_bytes,
+        elapsed_seconds=elapsed,
+        size_regression=regression,
+        warning_message=warning_msg,
+        curated_duplicates=curated,
+    )
+
+
+def pack_batch(
+    root_dir: Path,
+    output_dir: Path,
+    config: PackConfig | None = None,
+) -> list[BatchItemResult]:
+    """Pack each immediate child directory containing images into its own .packng archive.
+
+    Args:
+        root_dir: Parent directory containing one subdirectory per art set.
+        output_dir: Directory where generated .packng archives will be written.
+        config: Optional PackConfig shared across all child packs.
+
+    Returns:
+        List of BatchItemResult entries in natural directory order.
+
+    Raises:
+        FileNotFoundError: If root_dir does not exist or is not a directory.
+    """
+    resolved_root = root_dir.resolve()
+    if not resolved_root.is_dir():
+        raise FileNotFoundError(f"Batch root directory not found: {root_dir}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    subdirs = sorted(
+        (p for p in resolved_root.iterdir() if p.is_dir()),
+        key=lambda p: natural_sort_key(p.name),
+    )
+
+    results: list[BatchItemResult] = []
+    for subdir in subdirs:
+        has_images = any(
+            child.is_file() and child.suffix.lower() in SUPPORTED_EXTENSIONS
+            for child in subdir.rglob("*")
+        )
+        if not has_images:
+            continue
+        out_file = output_dir / f"{subdir.name}.packng"
+        try:
+            stats = pack_inputs([subdir], out_file, config=config)
+            results.append(
+                BatchItemResult(
+                    source_dir=str(subdir), output_path=str(out_file), stats=stats
+                )
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            logger.error("Batch pack failed for %s: %s", subdir, exc)
+            results.append(
+                BatchItemResult(
+                    source_dir=str(subdir),
+                    output_path=str(out_file),
+                    stats=None,
+                    error=str(exc),
+                )
+            )
+    return results
+
+
+def update_manifest(archive_path: Path, manifest: ArchiveManifest) -> None:
+    """Rewrite manifest.json inside an existing .packng archive without re-encoding layers.
+
+    Copies all layer, metadata, and thumbnail ZIP entries byte-for-byte into a
+    temporary archive and atomically replaces archive_path.
+
+    Args:
+        archive_path: Path to the existing .packng archive.
+        manifest: Updated validated ArchiveManifest to write.
+    """
+    resolved = archive_path.resolve()
+    tmp_path = resolved.with_suffix(resolved.suffix + ".manifest.tmp")
+    new_json = manifest.to_json_bytes()
+    try:
+        with (
+            zipfile.ZipFile(resolved, mode="r") as src_zip,
+            zipfile.ZipFile(
+                tmp_path,
+                mode="w",
+                compression=zipfile.ZIP_STORED,
+                allowZip64=True,
+            ) as dst_zip,
+        ):
+            dst_zip.writestr("PACKNG_FORMAT", FORMAT_MAGIC)
+            dst_zip.writestr("manifest.json", new_json)
+            for info in src_zip.infolist():
+                if info.filename in ("PACKNG_FORMAT", "manifest.json"):
+                    continue
+                dst_zip.writestr(info.filename, src_zip.read(info.filename))
+        os.replace(tmp_path, resolved)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def verify_archive(archive_path: Path) -> int:
+    """Verify SHA-256 pixel integrity of all scenes and variants in a .packng file.
+
+    Args:
+        archive_path: Path to the .packng archive.
+
+    Returns:
+        Total number of verified variants.
+    """
+    with PackngArchive(archive_path) as archive:
+        return archive.verify_all()
+
+
+def unpack_archive(
+    archive_path: Path,
+    output_dir: Path,
+    options: UnpackConfig | None = None,
+) -> list[Path]:
+    """Unpack variants from a .packng archive to lossless PNG (or requested JPEG).
+
+    Restores original relative subfolder paths, preserved metadata chunks, and
+    original mtime timestamps.
+
+    Args:
+        archive_path: Path to the .packng archive.
+        output_dir: Root directory where unpacked files will be written.
+        options: Optional UnpackConfig filtering scenes/variants and output format.
+
+    Returns:
+        List of written file paths.
+
+    Raises:
+        ValueError: If verification fails for any unpacked variant.
+    """
+    cfg = options if options is not None else UnpackConfig()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+
+    scene_filter_set = set(cfg.scene_filter) if cfg.scene_filter is not None else None
+    variant_filter_set = (
+        set(cfg.variant_filter) if cfg.variant_filter is not None else None
+    )
+
+    with PackngArchive(archive_path) as archive:
+        blobs = archive.load_metadata_blobs()
+        for scene in archive.manifest.scenes:
+            if (
+                scene_filter_set is not None
+                and scene.scene_id not in scene_filter_set
+                and scene.label not in scene_filter_set
+            ):
+                continue
+
+            selected_variants = [
+                v
+                for v in scene.variants
+                if variant_filter_set is None
+                or v.relative_path in variant_filter_set
+                or Path(v.relative_path).name in variant_filter_set
+                or str(v.variant_id) in variant_filter_set
+            ]
+            if not selected_variants:
+                continue
+
+            base_pixels, _ = archive.decode_layer(scene.base_layer)
+            layer_map = scene.layer_map()
+            needed_ids = {lid for v in selected_variants for lid in v.layer_ids}
+            decoded_layers = {
+                lid: archive.decode_layer(layer_map[lid]) for lid in needed_ids
+            }
+
+            for variant in selected_variants:
+                canvas = base_pixels.copy()
+                ordered = sorted(
+                    (layer_map[lid] for lid in variant.layer_ids),
+                    key=lambda item: item.z_order,
+                )
+                for layer in ordered:
+                    patch, mask = decoded_layers[layer.layer_id]
+                    apply_layer_to_canvas(canvas, layer, patch, mask)
+
+                if cfg.verify:
+                    export_arr = convert_canvas_to_export_mode(
+                        canvas, variant.export_mode
+                    )
+                    digest = compute_pixel_sha256(export_arr)
+                    if digest != variant.pixel_sha256:
+                        raise ValueError(
+                            f"Verification failed for {variant.relative_path}: "
+                            f"expected {variant.pixel_sha256}, got {digest}"
+                        )
+
+                rel_out = remap_output_path(variant.relative_path, cfg.output_format)
+                dest = output_dir / rel_out
+                save_variant_image(canvas, variant, blobs, dest, options=cfg)
+                written.append(dest)
+
+    return written
+
+
+def export_ora(
+    archive_path: Path,
+    output_ora: Path,
+    scene_index: int = 0,
+) -> list[str]:
+    """Export one scene of a .packng archive to an OpenRaster 0.0.5 (.ora) file.
+
+    Args:
+        archive_path: Source .packng archive.
+        output_ora: Destination .ora path.
+        scene_index: Zero-based index of the scene to export.
+
+    Returns:
+        List of warning strings (e.g., if any layer contains alpha-decreasing edits
+        that OpenRaster's SRC_OVER blending cannot represent identically).
+
+    Raises:
+        IndexError: If scene_index is out of range.
+    """
+    warnings: list[str] = []
+    output_ora.parent.mkdir(parents=True, exist_ok=True)
+
+    with PackngArchive(archive_path) as archive:
+        scene = archive.manifest.scenes[scene_index]
+        width, height = scene.canvas.width, scene.canvas.height
+
+        base_pixels, _ = archive.decode_layer(scene.base_layer)
+        merged_canvas = archive.reconstruct_variant(scene_index, 0)
+        merged_rgba = convert_canvas_to_export_mode(merged_canvas, "RGBA")
+
+        root_el = ET.Element("image", {"version": "0.0.5", "w": str(width), "h": str(height)})
+        root_stack = ET.SubElement(root_el, "stack")
+
+        data_entries: list[tuple[str, bytes]] = []
+        ordered_deltas = sorted(scene.layers, key=lambda lyr: lyr.z_order, reverse=True)
+        for layer in ordered_deltas:
+            patch, mask = archive.decode_layer(layer)
+            rgba_patch = _patch_to_ora_rgba(patch, mask, layer, warnings)
+            buf = io.BytesIO()
+            Image.fromarray(rgba_patch, mode="RGBA").save(buf, format="PNG", compress_level=6)
+            src_rel = f"data/{layer.layer_id}.png"
+            data_entries.append((src_rel, buf.getvalue()))
+            visible = "visible" if layer.layer_id in scene.variants[0].layer_ids else "hidden"
+            ET.SubElement(
+                root_stack,
+                "layer",
+                {
+                    "name": layer.layer_id,
+                    "src": src_rel,
+                    "x": str(layer.bbox.x),
+                    "y": str(layer.bbox.y),
+                    "opacity": "1.0",
+                    "visibility": visible,
+                },
+            )
+
+        base_rgba = convert_canvas_to_export_mode(base_pixels, "RGBA")
+        base_buf = io.BytesIO()
+        Image.fromarray(base_rgba, mode="RGBA").save(base_buf, format="PNG", compress_level=6)
+        base_src = f"data/{scene.base_layer.layer_id}.png"
+        data_entries.append((base_src, base_buf.getvalue()))
+        ET.SubElement(
+            root_stack,
+            "layer",
+            {
+                "name": scene.base_layer.layer_id,
+                "src": base_src,
+                "x": "0",
+                "y": "0",
+                "opacity": "1.0",
+                "visibility": "visible",
+            },
+        )
+
+        merged_buf = io.BytesIO()
+        Image.fromarray(merged_rgba, mode="RGBA").save(merged_buf, format="PNG", compress_level=6)
+        thumb_img = Image.fromarray(merged_rgba, mode="RGBA")
+        thumb_img.thumbnail((256, 256), Image.Resampling.LANCZOS)
+        thumb_buf = io.BytesIO()
+        thumb_img.save(thumb_buf, format="PNG", compress_level=6)
+
+        xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(
+            root_el, encoding="utf-8"
+        )
+
+    tmp_ora = output_ora.with_suffix(output_ora.suffix + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp_ora, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("mimetype", b"image/openraster")
+            zf.writestr("stack.xml", xml_bytes)
+            zf.writestr("mergedimage.png", merged_buf.getvalue())
+            zf.writestr("Thumbnails/thumbnail.png", thumb_buf.getvalue())
+            for entry_name, png_bytes in data_entries:
+                zf.writestr(entry_name, png_bytes)
+        os.replace(tmp_ora, output_ora)
+    except Exception:
+        if tmp_ora.exists():
+            tmp_ora.unlink()
+        raise
+
+    return warnings
+
+
+def _verify_small_scene_payloads(
+    item: tuple[
+        SceneSpec,
+        tuple[bytes, bytes | None],
+        list[tuple[LayerSpec, bytes, bytes | None]],
+    ],
+) -> int:
+    scene, (base_payload, base_mask), raw_deltas = item
+    if scene.base_layer.codec == "zstd-filtered":
+        base_pixels, _ = decode_zstf(base_payload)
+    elif scene.base_layer.codec == "png":
+        base_pixels, _ = decode_png_layer(base_payload, base_mask, scene.base_layer.mode)
+    else:
+        raise ValueError(f"Unsupported layer codec: {scene.base_layer.codec!r}")
+
+    canvas_w = scene.canvas.width
+    canvas_h = scene.canvas.height
+    if base_pixels.shape[2] == 4:
+        base_rgba = np.ascontiguousarray(base_pixels)
+    else:
+        base_rgba = np.empty((canvas_h, canvas_w, 4), dtype=np.uint8)
+        base_rgba[:, :, :3] = base_pixels
+        base_rgba[:, :, 3] = 255
+
+    decoded_layers: dict[str, CompactDecodedLayer] = {}
+    for lyr, payload, mask_bytes in raw_deltas:
+        if lyr.codec == "zstd-filtered":
+            compact = decode_zstf_compact(
+                payload, lyr.bbox.x, lyr.bbox.y, canvas_w, canvas_h
+            )
+        elif lyr.codec == "png":
+            pix, msk = decode_png_layer(payload, mask_bytes, lyr.mode)
+            compact = compact_pixels_to_rgba_layer(
+                pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
+            )
+        else:
+            raise ValueError(f"Unsupported layer codec: {lyr.codec!r}")
+        if (compact.height, compact.width) != (lyr.bbox.height, lyr.bbox.width):
+            raise ValueError(
+                f"Layer {lyr.layer_id} decoded shape "
+                f"{(compact.height, compact.width)} mismatches bbox "
+                f"{(lyr.bbox.height, lyr.bbox.width)}"
+            )
+        decoded_layers[lyr.layer_id] = compact
+
+    layer_map = scene.layer_map()
+    for variant in scene.variants:
+        canvas = base_rgba.copy()
+        canvas_u32 = canvas.view(np.uint32).ravel()
+        ordered = sorted(
+            (layer_map[lid] for lid in variant.layer_ids),
+            key=lambda entry: entry.z_order,
+        )
+        for lyr in ordered:
+            _apply_compact_layer_to_rgba(
+                canvas, canvas_u32, lyr, decoded_layers[lyr.layer_id]
+            )
+        export_arr = convert_canvas_to_export_mode(canvas, variant.export_mode)
+        digest = compute_pixel_sha256(export_arr)
+        if digest != variant.pixel_sha256:
+            raise ValueError(
+                f"SHA-256 mismatch in scene {scene.scene_id} variant "
+                f"{variant.variant_id} ({variant.relative_path}): "
+                f"expected {variant.pixel_sha256}, got {digest}"
+            )
+    return len(scene.variants)
+
+
+def _factorize_and_encode_scene(
+    scene_idx: int,
+    scene_input: SceneInput,
+    pre_scan: SceneScanResult | None,
+    config: PackConfig,
+    on_layer: Callable[[int, int], None] | None = None,
+) -> _EncodedSceneBundle:
+    from packng.analyzer import factorize_scene
+
+    scene_id = f"S{scene_idx:03d}"
+    factorized = factorize_scene(scene_input, scene_id, config, pre_scan=pre_scan)
+    encoded_base, encoded_deltas = _encode_scene_layers(
+        factorized, config, on_layer=on_layer
+    )
+    thumb_bytes = (
+        _build_thumbnail_png(factorized)
+        if scene_idx == 0 and config.include_thumbnail
+        else None
+    )
+    return _EncodedSceneBundle(
+        scene_id=factorized.scene_id,
+        label=factorized.label,
+        canvas=factorized.canvas,
+        encoded_base=encoded_base,
+        encoded_deltas=tuple(encoded_deltas),
+        variants=factorized.variants,
+        variant_layer_ids=factorized.variant_layer_ids,
+        controls=factorized.controls,
+        thumb_bytes=thumb_bytes,
+    )
+
+
+def _encode_scene_layers(
+    scene: FactorizedScene,
+    config: PackConfig,
+    on_layer: Callable[[int, int], None] | None = None,
+) -> tuple[_EncodedLayerResult, list[_EncodedLayerResult]]:
+    workers = (
+        config.max_workers
+        if config.max_workers is not None
+        else max(1, min(12, os.cpu_count() or 1))
+    )
+    all_patches: list[RawLayerPatch] = [scene.base_patch, *scene.delta_patches]
+    total_layers = len(all_patches)
+    use_pool = total_layers > 1 and workers > 1
+    zstd_opts = ZstfEncodeOptions(
+        level=config.compression_level,
+        workers=1 if use_pool else config.zstd_workers,
+    )
+    png_level = max(0, min(9, config.compression_level))
+
+    def _encode_one(patch: RawLayerPatch) -> _EncodedLayerResult:
+        if config.codec == "zstd-filtered":
+            payload = encode_zstf(patch.pixels, patch.mask, options=zstd_opts)
+            mode: LayerMode = "opaque" if patch.mask is None else "masked_copy"
+            path = f"layers/{patch.layer_id}.zstf"
+            spec = LayerSpec(
+                layer_id=patch.layer_id,
+                layer_type="copy",
+                role=patch.role,
+                codec="zstd-filtered",
+                mode=mode,
+                path=path,
+                mask_path=None,
+                bbox=patch.bbox,
+                z_order=patch.z_order,
+                pixel_count=patch.pixel_count,
+                compressed_bytes=len(payload),
+                support_variants=patch.support_variants,
+            )
+            return _EncodedLayerResult(spec=spec, payload=payload, mask_payload=None)
+
+        payload, mask_bytes, mode_str = encode_png_layer(
+            patch.pixels, patch.mask, compress_level=png_level
+        )
+        path = f"layers/{patch.layer_id}.png"
+        mask_path = f"layers/{patch.layer_id}.mask.png" if mask_bytes is not None else None
+        total_bytes = len(payload) + (len(mask_bytes) if mask_bytes is not None else 0)
+        spec = LayerSpec(
+            layer_id=patch.layer_id,
+            layer_type="copy",
+            role=patch.role,
+            codec="png",
+            mode=mode_str,  # type: ignore[arg-type]
+            path=path,
+            mask_path=mask_path,
+            bbox=patch.bbox,
+            z_order=patch.z_order,
+            pixel_count=patch.pixel_count,
+            compressed_bytes=total_bytes,
+            support_variants=patch.support_variants,
+        )
+        return _EncodedLayerResult(spec=spec, payload=payload, mask_payload=mask_bytes)
+
+    if not use_pool:
+        encoded: list[_EncodedLayerResult] = []
+        for idx, patch in enumerate(all_patches, start=1):
+            encoded.append(_encode_one(patch))
+            if on_layer is not None:
+                on_layer(idx, total_layers)
+        return encoded[0], encoded[1:]
+
+    # Longest-processing-time-first ordering encodes base + deltas concurrently
+    # while bounding concurrent high-level Zstd contexts to <= 8 (no nested MT).
+    pool_workers = (
+        min(8, workers, total_layers)
+        if config.codec == "zstd-filtered" and config.compression_level >= 10
+        else min(workers, total_layers)
+    )
+    order = sorted(
+        range(total_layers),
+        key=lambda i: all_patches[i].bbox.area,
+        reverse=True,
+    )
+    encoded_opt: list[_EncodedLayerResult | None] = [None] * total_layers
+    if on_layer is None:
+        ordered_patches = [all_patches[i] for i in order]
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            ordered_results = list(pool.map(_encode_one, ordered_patches))
+        for orig_idx, res in zip(order, ordered_results):
+            encoded_opt[orig_idx] = res
+    else:
+        on_layer(0, total_layers)
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            fut_to_orig = {
+                pool.submit(_encode_one, all_patches[orig_idx]): orig_idx
+                for orig_idx in order
+            }
+            for fut in as_completed(fut_to_orig):
+                orig_idx = fut_to_orig[fut]
+                encoded_opt[orig_idx] = fut.result()
+                done_count += 1
+                on_layer(done_count, total_layers)
+    encoded_all = [res for res in encoded_opt if res is not None]
+    return encoded_all[0], encoded_all[1:]
+
+
+def _build_thumbnail_png(scene: FactorizedScene) -> bytes:
+    canvas = scene.base_patch.pixels.copy()
+    patch_map = {p.layer_id: p for p in scene.delta_patches}
+    for lid in scene.variant_layer_ids[0]:
+        patch = patch_map[lid]
+        bbox = patch.bbox
+        region = canvas[bbox.y : bbox.y + bbox.height, bbox.x : bbox.x + bbox.width]
+        if patch.mask is None:
+            region[:, :, :] = patch.pixels
+        else:
+            cv2.copyTo(patch.pixels, patch.mask.view(np.uint8), region)
+
+    mode = "RGBA" if canvas.shape[2] == 4 else "RGB"
+    thumb = Image.fromarray(canvas, mode=mode)
+    thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    thumb.save(buf, format="PNG", compress_level=6)
+    return buf.getvalue()
+
+
+def _patch_to_ora_rgba(
+    patch: np.ndarray,
+    mask: np.ndarray | None,
+    layer: LayerSpec,
+    warnings: list[str],
+) -> np.ndarray:
+    rgba = convert_canvas_to_export_mode(patch, "RGBA").copy()
+    if mask is not None:
+        if patch.shape[2] == 4 and bool(np.any(patch[:, :, 3][mask] < 255)):
+            warnings.append(
+                f"Layer {layer.layer_id} modifies semi-transparent/erased alpha pixels; "
+                f"OpenRaster SRC_OVER blending may not reproduce those pixels bit-identically."
+            )
+        rgba[~mask] = 0
+    return rgba

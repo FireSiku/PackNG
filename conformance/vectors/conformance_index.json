@@ -1,0 +1,139 @@
+{
+  "format_version": 1,
+  "vectors": [
+    {
+      "file": "zstf_combinatorial.packng",
+      "bytes": 8610,
+      "scenes": [
+        {
+          "scene_id": "S000",
+          "width": 80,
+          "height": 96,
+          "storage_channels": 3,
+          "variants": [
+            {
+              "relative_path": "rect_bottom0_top0.png",
+              "export_mode": "RGB",
+              "pixel_sha256": "d4e18f9805efc22e73f0dedcd483a50c6720276a756a2129367fc873fb08b0bc"
+            },
+            {
+              "relative_path": "rect_bottom0_top1.png",
+              "export_mode": "RGB",
+              "pixel_sha256": "abfd33a93059a2698c317cb9d5d95450b3958fa8e2a9c438e61689b9557e4719"
+            },
+            {
+              "relative_path": "rect_bottom1_top0.png",
+              "export_mode": "RGB",
+              "pixel_sha256": "ff80ff470ee8d4579abb78ecb15cf6a04ae59ef2d940fa86e2c664c54e3ad6e8"
+            },
+            {
+              "relative_path": "rect_bottom1_top1.png",
+              "export_mode": "RGB",
+              "pixel_sha256": "9a09b4d1b013a021550ac94005f2b5daaacfe0d523d486970b6c12ec1b6cebdb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "file": "png_alpha_erasing.packng",
+      "bytes": 5202,
+      "scenes": [
+        {
+          "scene_id": "S000",
+          "width": 64,
+          "height": 64,
+          "storage_channels": 4,
+          "variants": [
+            {
+              "relative_path": "base.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "88863aafae6a2841e41ab8ef3e281a807ee0ddadfe9e9e19b9474f956e21bfff"
+            },
+            {
+              "relative_path": "erased.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "ce27b8feb7ba6fbdb99a03c818234f9246e8fc15aa55695c93f26eefac1780e9"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "file": "occlusion_z_order.packng",
+      "bytes": 12104,
+      "scenes": [
+        {
+          "scene_id": "S000",
+          "width": 96,
+          "height": 96,
+          "storage_channels": 3,
+          "variants": [
+            {
+              "relative_path": "00_base.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "6c852bbdc699eb965ac181048eed5fbedf6c01f1ab4db0f7591e63ac98ac76fd"
+            },
+            {
+              "relative_path": "01_horiz_bar.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "1677c6d63bd2dbde2bef531d76137cc788ef38d6ed617eebf5a933c67bdec98d"
+            },
+            {
+              "relative_path": "02_vert_bar.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "c7b5dedd31f3a427631910525467df6983e43f75bb05c567eba15a0adca39b16"
+            },
+            {
+              "relative_path": "03_cross_overlap.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "99febd66204f5c8c7009512702759f9f0219c29f5b68638f0b4e9fbe19e41198"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "file": "multi_scene.packng",
+      "bytes": 9756,
+      "scenes": [
+        {
+          "scene_id": "S000",
+          "width": 64,
+          "height": 64,
+          "storage_channels": 3,
+          "variants": [
+            {
+              "relative_path": "sceneA_0.png",
+              "export_mode": "RGB",
+              "pixel_sha256": "0a281f6dda8d8ce06ada7ff83d4ad376006ebc7780e372cc4e70f204cf0cb61b"
+            },
+            {
+              "relative_path": "sceneA_1.png",
+              "export_mode": "RGB",
+              "pixel_sha256": "d36f422ffa1e5d2e794acf2db72d2d883700335d4dae5f5fbe5f63dc15266d83"
+            }
+          ]
+        },
+        {
+          "scene_id": "S001",
+          "width": 48,
+          "height": 80,
+          "storage_channels": 4,
+          "variants": [
+            {
+              "relative_path": "sceneB_0.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "33c2a237b008504342b39d32ef6b8822665fea58aa72ed3bf631b0beca417139"
+            },
+            {
+              "relative_path": "sceneB_1.png",
+              "export_mode": "RGBA",
+              "pixel_sha256": "f8d4c89d097e4803de9f054bec094ba55e4e5cb499921914f9b7a887cc5e9fb3"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

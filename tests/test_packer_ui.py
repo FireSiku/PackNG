@@ -1,0 +1,358 @@
+"""Unit and headless Qt tests for In-Viewer Packing, progress, and Control Review."""
+
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+pytest.importorskip("PySide6")
+from PySide6.QtCore import QMimeData, QPoint, QSettings, Qt, QUrl  # noqa: E402
+from PySide6.QtGui import QDragEnterEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from packng.archive import PackngArchive, pack_inputs, update_manifest  # noqa: E402
+from packng.models import (  # noqa: E402
+    BBox,
+    ControlGroup,
+    PackCancelledError,
+    PackConfig,
+    PackProgress,
+    ProgressMonitor,
+    TraitOption,
+    apply_default_variant_to_controls,
+    infer_default_variant_index,
+    reorder_control_options,
+)
+from packng.viewer.app import PackngViewerWindow  # noqa: E402
+from packng.viewer.compositor import ArchiveCompositor  # noqa: E402
+from packng.viewer.packer_ui import (  # noqa: E402
+    ControlReviewDialog,
+    PackFolderDialog,
+    PackProgressDialog,
+    _to_native_path,
+)
+
+
+def _ensure_qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        return QApplication([])
+    assert isinstance(app, QApplication)
+    return app
+
+
+def test_reorder_control_options_and_apply_default_variant() -> None:
+    """Option reordering and default-variant anchoring update IDs and placeholders cleanly."""
+    bbox = BBox(0, 0, 16, 16)
+    radio = ControlGroup(
+        group_id="G00",
+        label="Group 1",
+        kind="radio",
+        options=(
+            TraitOption("O00", "Default", (0, 1), bbox),
+            TraitOption("O01", "Option 2", (2, 3), bbox),
+            TraitOption("O02", "Option 3", (4, 5), bbox),
+        ),
+    )
+    named_radio = ControlGroup(
+        group_id="G01",
+        label="Bottom Rect",
+        kind="radio",
+        options=(
+            TraitOption("O00", "Red", (0, 2, 4), bbox),
+            TraitOption("O01", "Blue", (1, 3, 5), bbox),
+        ),
+    )
+    toggle = ControlGroup(
+        group_id="G02",
+        label="Yellow Bar",
+        kind="toggle",
+        options=(
+            TraitOption("O00", "Default", (0, 2, 4), bbox),
+            TraitOption("O01", "Yellow", (1, 3, 5), bbox),
+        ),
+    )
+
+    # Generic radio reorder refreshes placeholder labels while renumbering O00..O02
+    moved = reorder_control_options(radio, [2, 0, 1])
+    assert [opt.option_id for opt in moved.options] == ["O00", "O01", "O02"]
+    assert [opt.label for opt in moved.options] == ["Default", "Option 2", "Option 3"]
+    assert moved.options[0].support_variants == (4, 5)
+
+    # Named radio reorder preserves custom names verbatim
+    moved_named = reorder_control_options(named_radio, [1, 0])
+    assert [opt.label for opt in moved_named.options] == ["Blue", "Red"]
+
+    with pytest.raises(ValueError, match="permutation"):
+        reorder_control_options(radio, [0, 0, 1])
+
+    # Anchoring default variant 5 sets every group's slot 0 to contain variant 5
+    anchored = apply_default_variant_to_controls((radio, named_radio, toggle), 5)
+    assert infer_default_variant_index(anchored, 6) == 5
+    assert 5 in anchored[0].options[0].support_variants
+    assert anchored[1].options[0].label == "Blue"
+    assert 5 in anchored[2].options[0].support_variants
+    assert anchored[2].options[0].option_id == "O00"
+
+
+def test_pack_inputs_emits_dual_progress_and_supports_cancellation(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """pack_inputs emits monotonic dual-bar progress and honors cooperative cancel."""
+    events: list[PackProgress] = []
+    out_ok = outputs_root / "progress_verified.packng"
+    monitor = ProgressMonitor(on_progress=events.append)
+
+    stats = pack_inputs(
+        [combinatorial_dataset],
+        out_ok,
+        PackConfig(compression_level=3, verify_after_pack=True),
+        monitor=monitor,
+    )
+    assert stats.variant_count == 12
+    assert len(events) >= 5
+    overall_vals = [ev.overall_done for ev in events]
+    assert overall_vals == sorted(overall_vals)
+    assert overall_vals[-1] == 1000
+    phases = {ev.phase for ev in events}
+    assert "Discovering Images" in phases
+    assert "Encoding Scenes" in phases
+    assert "Verifying SHA-256 Integrity" in phases
+
+    # Cooperative cancellation cleans up temporary archive cleanly
+    cancel_evt = threading.Event()
+    out_cancel = outputs_root / "progress_cancelled.packng"
+
+    def _cancel_midway(ev: PackProgress) -> None:
+        if ev.overall_done >= 30:
+            cancel_evt.set()
+
+    with pytest.raises(PackCancelledError):
+        pack_inputs(
+            [combinatorial_dataset],
+            out_cancel,
+            PackConfig(compression_level=3),
+            monitor=ProgressMonitor(
+                on_progress=_cancel_midway, cancel_event=cancel_evt
+            ),
+        )
+    assert not out_cancel.exists()
+    assert not out_cancel.with_suffix(".packng.tmp").exists()
+
+
+def test_pack_folder_dialog_cli_parity_and_codec_switching(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """PackFolderDialog exposes CLI options, auto-fills output path, and switches codecs."""
+    _ensure_qapp()
+    ini_path = outputs_root / "pack_dialog_settings.ini"
+    settings = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    dlg = PackFolderDialog(
+        initial_folder=combinatorial_dataset, settings=settings
+    )
+    try:
+        assert dlg.input_folder == combinatorial_dataset.resolve()
+        assert dlg.output_archive_path.name == f"{combinatorial_dataset.name}.packng"
+        assert dlg.open_review_after is True
+        assert "&&" in dlg._review_after_chk.text()
+        assert "/" not in dlg._input_edit.text() or os.sep == "/"
+        assert "/" not in dlg._output_edit.text() or os.sep == "/"
+        assert _to_native_path("F:/Projects/PackNG/test.packng") == (
+            "F:\\Projects\\PackNG\\test.packng"
+            if os.sep == "\\"
+            else "F:/Projects/PackNG/test.packng"
+        )
+
+        # Advanced section starts collapsed and expands cleanly on toggle
+        assert dlg._advanced_panel.isHidden() is True
+        assert dlg._advanced_toggle_btn.text().startswith(">")
+        dlg._advanced_toggle_btn.setChecked(True)
+        assert dlg._advanced_panel.isHidden() is False
+        assert dlg._advanced_toggle_btn.text().startswith("v")
+
+        default_cfg = dlg.build_config()
+        assert default_cfg.codec == "zstd-filtered"
+        assert default_cfg.compression_level == 12
+        assert default_cfg.ram_budget_bytes == 4096 * 1024 * 1024
+        assert default_cfg.dedupe_exact is True
+        assert default_cfg.dedupe_lower_res is True
+        assert default_cfg.dedupe_lossy_reencodes is True
+        assert default_cfg.auto_split_scenes is True
+        assert default_cfg.split_subfolders is False
+        assert default_cfg.scene_diff_threshold == pytest.approx(0.95)
+        assert default_cfg.scene_edge_threshold == pytest.approx(0.45)
+
+        # Switching to PNG adjusts level range and default cleanly
+        dlg._codec_combo.setCurrentIndex(1)
+        assert dlg._level_spin.maximum() == 9
+        assert dlg._level_spin.value() == 6
+
+        # Disabling auto-split disables threshold spinboxes
+        dlg._auto_split_chk.setChecked(False)
+        assert dlg._diff_thr_spin.isEnabled() is False
+        assert dlg._edge_thr_spin.isEnabled() is False
+
+        dlg._split_subfolders_chk.setChecked(True)
+        dlg._dedupe_lower_res_chk.setChecked(False)
+        dlg._ram_spin.setValue(256)
+        dlg._temp_dir_edit.setText(str(outputs_root))
+
+        custom_cfg = dlg.build_config()
+        assert custom_cfg.codec == "png"
+        assert custom_cfg.compression_level == 6
+        assert custom_cfg.auto_split_scenes is False
+        assert custom_cfg.split_subfolders is True
+        assert custom_cfg.dedupe_lower_res is False
+        assert custom_cfg.ram_budget_bytes == 256 * 1024 * 1024
+        assert custom_cfg.temp_dir == str(outputs_root)
+    finally:
+        dlg.close()
+
+
+def test_pack_progress_dialog_runs_worker_and_updates_dual_bars(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """PackProgressDialog drives PackWorker and updates overall and step bars."""
+    app = _ensure_qapp()
+    out_arc = outputs_root / "viewer_packed_combo.packng"
+    cfg = PackConfig(compression_level=3, min_shared_savings=64)
+
+    dlg = PackProgressDialog(combinatorial_dataset, out_arc, cfg)
+    try:
+        # Pump Qt events until the background QThread signals completion
+        while dlg._worker.isRunning():
+            app.processEvents()
+            dlg._worker.wait(20)
+        app.processEvents()
+
+        assert dlg.was_cancelled is False
+        assert dlg.error_message is None
+        assert dlg.stats is not None
+        assert dlg.stats.variant_count == 12
+        assert dlg._overall_bar.value() == 1000
+        assert out_arc.is_file()
+    finally:
+        dlg.close()
+
+
+def test_control_review_dialog_anchor_rename_reorder_and_discard(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """ControlReviewDialog anchors defaults, renames/reorders options, and supports discard."""
+    _ensure_qapp()
+    arc_path = outputs_root / "review_wizard_combo.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        comp = ArchiveCompositor(arc, composite_cache_mb=32)
+        orig_manifest = comp.manifest
+        dlg = ControlReviewDialog(comp, initial_scene_idx=0)
+        try:
+            assert dlg.current_step_index == 0
+            # Pick variant 7 as the scene default and advance to Group 1
+            dlg._on_select_default_variant(7)
+            dlg._on_next()
+            assert dlg.current_step_index == 1
+            assert dlg.modified is True
+            assert infer_default_variant_index(comp.get_scene(0).controls, 12) == 7
+
+            # Verify large 160px option previews and inline editing + reordering
+            assert dlg._group_name_edit is not None
+            assert len(dlg._option_edits) >= 2
+            dlg._group_name_edit.setText("Renamed Trait Axis")
+            dlg._option_edits[0].setText("Primary State")
+            dlg._reorder_current_option(0, 1)
+
+            ess, _ = comp.ordered_controls(0)
+            assert ess[0].label == "Renamed Trait Axis"
+            assert ess[0].options[1].label == "Primary State"
+
+            # Discarding restores the exact original manifest
+            dlg._on_discard_and_close()
+            assert dlg.modified is False
+            assert comp.manifest == orig_manifest
+        finally:
+            dlg.close()
+
+        # Re-open, rename, and save via Skip Remaining & Save
+        dlg2 = ControlReviewDialog(comp, initial_scene_idx=0)
+        try:
+            dlg2._on_next()
+            assert dlg2._group_name_edit is not None
+            dlg2._group_name_edit.setText("Saved Group Name")
+            dlg2._on_save_and_close()
+            assert dlg2.modified is True
+            ess2, _ = comp.ordered_controls(0)
+            assert ess2[0].label == "Saved Group Name"
+        finally:
+            dlg2.close()
+
+
+def test_viewer_window_exposes_pack_actions_and_accepts_folder_drag(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """PackngViewerWindow enables Review Labels after load and accepts dropped folders."""
+    _ensure_qapp()
+    arc_path = outputs_root / "viewer_drag_folder_check.packng"
+    pack_inputs([combinatorial_dataset], arc_path, PackConfig(compression_level=3))
+
+    win = PackngViewerWindow(initial_archive=None, prompt_association=False)
+    try:
+        assert win._review_labels_btn.isEnabled() is False
+        assert win._act_review_controls.isEnabled() is False
+
+        # Verify dragging a directory is accepted by dragEnterEvent
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(combinatorial_dataset))])
+        ev = QDragEnterEvent(
+            QPoint(10, 10),
+            Qt.DropAction.CopyAction,
+            mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        win.dragEnterEvent(ev)
+        assert ev.isAccepted() is True
+
+        # Opening an archive enables Review Labels
+        win.open_archive(arc_path, use_async=False)
+        assert win._review_labels_btn.isEnabled() is True
+        assert win._act_review_controls.isEnabled() is True
+    finally:
+        win.close()
+
+
+def test_viewer_opens_directly_on_anchored_default_variant(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """Reopening an archive after anchoring a default variant displays that variant."""
+    _ensure_qapp()
+    arc_path = outputs_root / "viewer_anchored_default.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        comp = ArchiveCompositor(arc, composite_cache_mb=32)
+        anchored = apply_default_variant_to_controls(comp.get_scene(0).controls, 7)
+        updated_manifest = comp.update_scene_labels(0, anchored)
+    update_manifest(arc_path, updated_manifest)
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        assert win._variant_idx == 7
+        assert win._last_state is not None
+        assert win._last_state.variant_index == 7
+    finally:
+        win.close()
