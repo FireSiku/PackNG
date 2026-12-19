@@ -643,6 +643,7 @@ class PackProgress:
     step_total: int
     phase: str
     message: str
+    step_is_percent: bool = False
 
 
 @dataclass(frozen=True, slots=True)

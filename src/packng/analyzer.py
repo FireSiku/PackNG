@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -306,7 +307,7 @@ def curate_and_partition_scenes(
         frac = min(1.0, done_imgs / max(1, total_imgs))
         monitor.emit(
             PackProgress(
-                overall_done=30 + int(frac * 200),
+                overall_done=30 + int(frac * 170),
                 overall_total=1000,
                 step_done=done_imgs,
                 step_total=total_imgs,
@@ -330,7 +331,7 @@ def curate_and_partition_scenes(
     )
     retained_scan_bytes = 0
 
-    _emit_scan(0, f"Scanning {total_imgs} images across {len(res_order)} resolution(s)...")
+    _emit_scan(0, f"Scanning images (0/{total_imgs})...")
 
     singleton_keys = [rk for rk in res_order if len(res_groups[rk]) == 1]
     if singleton_keys:
@@ -338,7 +339,7 @@ def curate_and_partition_scenes(
             rk = singleton_keys[0]
             scanned_buckets[rk] = _scan_singleton_bucket(res_groups[rk][0])
             scanned_imgs += 1
-            _emit_scan(scanned_imgs, f"Scanned {scanned_imgs}/{total_imgs} images")
+            _emit_scan(scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})...")
         else:
             s_workers = _resolve_io_workers(config.max_workers, len(singleton_keys))
             with ThreadPoolExecutor(max_workers=s_workers) as pool:
@@ -352,7 +353,16 @@ def curate_and_partition_scenes(
                     ):
                         scanned_buckets[rk] = bucket
                         scanned_imgs += 1
-                    _emit_scan(scanned_imgs, f"Scanned {scanned_imgs}/{total_imgs} images")
+                    _emit_scan(
+                        scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})..."
+                    )
+
+    def _on_bucket_scan_batch(delta: int) -> None:
+        nonlocal scanned_imgs
+        scanned_imgs += delta
+        _emit_scan(scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})...")
+
+    scan_batch_cb = _on_bucket_scan_batch if monitor is not None else None
 
     for res_key in res_order:
         if len(res_groups[res_key]) <= 1:
@@ -365,34 +375,47 @@ def curate_and_partition_scenes(
         est_bytes = res_key[0] * res_key[1] * 5
         retain_canvas = retained_scan_bytes + est_bytes <= scan_ram_cap
         bucket = _scan_resolution_bucket(
-            items, config.max_workers, retain_canvas=retain_canvas
+            items,
+            config.max_workers,
+            retain_canvas=retain_canvas,
+            on_batch=scan_batch_cb,
         )
+        if scan_batch_cb is None:
+            scanned_imgs += len(items)
         if retain_canvas:
             retained_scan_bytes += est_bytes
         if config.dedupe_exact and len(bucket.records) > 1:
             _curate_exact_duplicates_in_bucket(bucket, curated)
         if config.dedupe_lossy_reencodes and len(bucket.records) > 1:
+            if len(bucket.records) >= 32:
+                _emit_scan(
+                    scanned_imgs,
+                    f"Checking duplicates ({res_key[0]}x{res_key[1]}, {len(bucket.records)} images)...",
+                )
             _curate_lossy_reencodes_in_bucket(bucket, curated)
         scanned_buckets[res_key] = bucket
-        scanned_imgs += len(items)
-        _emit_scan(
-            scanned_imgs,
-            f"Scanned {res_key[0]}x{res_key[1]} bucket ({scanned_imgs}/{total_imgs} images)",
-        )
 
     if config.dedupe_lower_res and len(res_order) > 1:
-        if monitor is not None:
+        def _on_lower_res_bucket(done_b: int, total_b: int) -> None:
+            if monitor is None:
+                return
+            frac = min(1.0, done_b / max(1, total_b))
             monitor.emit(
                 PackProgress(
-                    overall_done=235,
+                    overall_done=200 + int(frac * 10),
                     overall_total=1000,
-                    step_done=total_imgs,
-                    step_total=total_imgs,
+                    step_done=done_b,
+                    step_total=total_b,
                     phase="Scanning & Curating",
-                    message="Checking for lower-resolution duplicates...",
+                    message=f"Checking lower-resolution duplicates ({done_b}/{total_b})...",
                 )
             )
-        _curate_lower_res_buckets(scanned_buckets, curated)
+
+        _curate_lower_res_buckets(
+            scanned_buckets,
+            curated,
+            on_progress=_on_lower_res_bucket if monitor is not None else None,
+        )
 
     curated.sort(key=lambda rec: natural_sort_key(rec.skipped_path))
 
@@ -420,27 +443,52 @@ def curate_and_partition_scenes(
             bool,
         ]
     ] = []
-    total_folders = max(1, len(folder_order))
-    for f_idx, fkey in enumerate(folder_order):
-        if monitor is not None:
-            monitor.emit(
-                PackProgress(
-                    overall_done=250 + int((f_idx / total_folders) * 65),
-                    overall_total=1000,
-                    step_done=f_idx,
-                    step_total=total_folders,
-                    phase="Partitioning Scenes",
-                    message=f"Clustering bucket {f_idx + 1}/{total_folders} ({fkey[1]}x{fkey[2]})...",
-                )
+    total_cluster_imgs = max(1, sum(len(folder_buckets[fk]) for fk in folder_order))
+    clustered_imgs = 0
+
+    def _emit_cluster(done_imgs: int, msg: str) -> None:
+        if monitor is None:
+            return
+        frac = min(1.0, done_imgs / total_cluster_imgs)
+        monitor.emit(
+            PackProgress(
+                overall_done=210 + int(frac * 75),
+                overall_total=1000,
+                step_done=done_imgs,
+                step_total=total_cluster_imgs,
+                phase="Partitioning Scenes",
+                message=msg,
             )
+        )
+
+    _emit_cluster(0, f"Clustering images (0/{total_cluster_imgs})...")
+    for fkey in folder_order:
         folder_key, width, height = fkey
         recs = sorted(
             folder_buckets[fkey],
             key=lambda r: natural_sort_key(r.entry.relative_path),
         )
         orig_bucket = scanned_buckets[(width, height)]
-        if config.auto_split_scenes and len(recs) > 1:
-            idx_groups = _cluster_fingerprints([r.fingerprint for r in recs], config)
+        bucket_size = len(recs)
+        if config.auto_split_scenes and bucket_size > 1:
+            base_imgs = clustered_imgs
+
+            def _on_cluster_frac(
+                frac: float,
+                start_imgs: int = base_imgs,
+                size: int = bucket_size,
+            ) -> None:
+                done_now = min(total_cluster_imgs, start_imgs + int(frac * size))
+                _emit_cluster(
+                    done_now,
+                    f"Clustering images ({done_now}/{total_cluster_imgs})...",
+                )
+
+            idx_groups = _cluster_fingerprints(
+                [r.fingerprint for r in recs],
+                config,
+                on_progress=_on_cluster_frac if monitor is not None else None,
+            )
             for grp in idx_groups:
                 sub_recs = [recs[i] for i in grp]
                 can_reuse = (
@@ -457,22 +505,54 @@ def curate_and_partition_scenes(
                 and recs[0].entry.abs_path == orig_bucket.ref_path
             )
             pending.append((folder_key, recs, orig_bucket, can_reuse))
-
-    if monitor is not None:
-        monitor.emit(
-            PackProgress(
-                overall_done=320,
-                overall_total=1000,
-                step_done=total_folders,
-                step_total=total_folders,
-                phase="Partitioning Scenes",
-                message=f"Partitioned into {len(pending)} scene(s)",
-            )
+        clustered_imgs += bucket_size
+        _emit_cluster(
+            clustered_imgs,
+            f"Clustering images ({clustered_imgs}/{total_cluster_imgs})...",
         )
+
+    _emit_cluster(total_cluster_imgs, f"Partitioned into {len(pending)} scene(s)")
 
     labels = _assign_scene_labels(
         [(folder_key, [r.entry for r in recs]) for folder_key, recs, _, _ in pending]
     )
+
+    prep_flags: list[bool] = []
+    sim_bytes = 0
+    for _, recs, orig_bucket, can_reuse in pending:
+        est_bytes = orig_bucket.width * orig_bucket.height * 5
+        if (
+            can_reuse
+            and orig_bucket.ref_pixels is not None
+            and orig_bucket.ever_changed is not None
+        ):
+            sim_bytes += est_bytes
+            prep_flags.append(False)
+        elif len(recs) == 1:
+            prep_flags.append(False)
+        elif sim_bytes + est_bytes <= scan_ram_cap:
+            sim_bytes += est_bytes
+            prep_flags.append(True)
+        else:
+            prep_flags.append(False)
+    prep_total = sum(prep_flags)
+    prep_done = 0
+
+    def _emit_prepare(done_p: int, msg: str) -> None:
+        if monitor is None or prep_total <= 0:
+            return
+        frac = min(1.0, done_p / prep_total)
+        monitor.emit(
+            PackProgress(
+                overall_done=285 + int(frac * 35),
+                overall_total=1000,
+                step_done=done_p,
+                step_total=prep_total,
+                phase="Preparing Scenes",
+                message=msg,
+            )
+        )
+
     results: list[tuple[SceneInput, SceneScanResult | None]] = []
     result_scan_bytes = 0
     for idx, ((_, recs, orig_bucket, can_reuse), label) in enumerate(
@@ -515,14 +595,35 @@ def curate_and_partition_scenes(
         elif len(recs) == 1:
             scan_res = None
         elif result_scan_bytes + est_bytes <= scan_ram_cap:
+            _emit_prepare(
+                prep_done,
+                f"Preparing scene {prep_done + 1}/{prep_total} ({label})...",
+            )
             info_lookup = {r.entry.abs_path: (r.info, r.is_opaque) for r in recs}
             scan_res = _scan_scene_with_pre_infos(
                 scene_in, info_lookup, config.max_workers
             )
             result_scan_bytes += est_bytes
+            prep_done += 1
+            _emit_prepare(
+                prep_done,
+                f"Prepared {prep_done}/{prep_total} scene(s)",
+            )
         else:
             scan_res = None
         results.append((scene_in, scan_res))
+
+    if monitor is not None and prep_total == 0:
+        monitor.emit(
+            PackProgress(
+                overall_done=320,
+                overall_total=1000,
+                step_done=total_cluster_imgs,
+                step_total=total_cluster_imgs,
+                phase="Partitioning Scenes",
+                message=f"Partitioned into {len(pending)} scene(s)",
+            )
+        )
 
     return results, tuple(curated)
 
@@ -556,44 +657,136 @@ def partition_and_scan_scenes(
             dict[Path, tuple[ScannedVariantInfo, bool]] | None,
         ]
     ] = []
-    total_buckets = max(1, len(bucket_order))
-    for b_idx, key in enumerate(bucket_order):
-        if monitor is not None:
-            monitor.emit(
-                PackProgress(
-                    overall_done=30 + int((b_idx / total_buckets) * 280),
-                    overall_total=1000,
-                    step_done=b_idx,
-                    step_total=total_buckets,
-                    phase="Partitioning Scenes",
-                    message=f"Scanning bucket {b_idx + 1}/{total_buckets} ({key[1]}x{key[2]})...",
-                )
+    total_imgs = max(1, len(discovered))
+    done_imgs = 0
+
+    def _emit_part(
+        work_units: float, step_done: int, step_total: int, phase: str, msg: str
+    ) -> None:
+        if monitor is None:
+            return
+        frac = min(1.0, work_units / total_imgs)
+        monitor.emit(
+            PackProgress(
+                overall_done=30 + int(frac * 255),
+                overall_total=1000,
+                step_done=step_done,
+                step_total=step_total,
+                phase=phase,
+                message=msg,
             )
+        )
+
+    _emit_part(
+        0.0,
+        0,
+        total_imgs,
+        "Partitioning Scenes",
+        f"Scanning images (0/{total_imgs})...",
+    )
+
+    for key in bucket_order:
+        if monitor is not None:
+            monitor.check_cancelled()
         folder_key, _, _ = key
         items = buckets[key]
         items.sort(key=lambda entry: natural_sort_key(entry.relative_path))
-        if not config.auto_split_scenes or len(items) <= 1:
+        bucket_size = len(items)
+        if not config.auto_split_scenes or bucket_size <= 1:
             pending.append((folder_key, items, None, None))
+            done_imgs += bucket_size
+            _emit_part(
+                float(done_imgs),
+                done_imgs,
+                total_imgs,
+                "Partitioning Scenes",
+                f"Scanning images ({done_imgs}/{total_imgs})...",
+            )
             continue
-        clustered = _cluster_and_scan_bucket(items, config)
+
+        bucket_start = done_imgs
+        bucket_scanned = 0
+
+        def _on_scan_batch(
+            delta: int,
+            start_imgs: int = bucket_start,
+            size: int = bucket_size,
+        ) -> None:
+            nonlocal bucket_scanned
+            bucket_scanned += delta
+            now = min(total_imgs, start_imgs + bucket_scanned)
+            _emit_part(
+                start_imgs + 0.7 * min(size, bucket_scanned),
+                now,
+                total_imgs,
+                "Partitioning Scenes",
+                f"Scanning images ({now}/{total_imgs})...",
+            )
+
+        def _on_cluster_frac(
+            frac: float,
+            start_imgs: int = bucket_start,
+            size: int = bucket_size,
+        ) -> None:
+            now = min(total_imgs, start_imgs + int(frac * size))
+            _emit_part(
+                start_imgs + size * (0.7 + 0.3 * frac),
+                now,
+                total_imgs,
+                "Partitioning Scenes",
+                f"Clustering images ({now}/{total_imgs})...",
+            )
+
+        clustered = _cluster_and_scan_bucket(
+            items,
+            config,
+            on_scan_batch=_on_scan_batch if monitor is not None else None,
+            on_cluster_frac=_on_cluster_frac if monitor is not None else None,
+        )
         for sub_items, full_scan_tuple, info_lookup in clustered:
             pending.append((folder_key, sub_items, full_scan_tuple, info_lookup))
-
-    if monitor is not None:
-        monitor.emit(
-            PackProgress(
-                overall_done=320,
-                overall_total=1000,
-                step_done=total_buckets,
-                step_total=total_buckets,
-                phase="Partitioning Scenes",
-                message=f"Partitioned into {len(pending)} scene(s)",
-            )
+        done_imgs += bucket_size
+        _emit_part(
+            float(done_imgs),
+            done_imgs,
+            total_imgs,
+            "Partitioning Scenes",
+            f"Clustering images ({done_imgs}/{total_imgs})...",
         )
+
+    _emit_part(
+        float(total_imgs),
+        total_imgs,
+        total_imgs,
+        "Partitioning Scenes",
+        f"Partitioned into {len(pending)} scene(s)",
+    )
 
     labels = _assign_scene_labels(
         [(folder_key, items) for folder_key, items, _, _ in pending]
     )
+    prep_total = sum(
+        1
+        for _, _, full_scan_tuple, info_lookup in pending
+        if full_scan_tuple is None and info_lookup is not None
+    )
+    prep_done = 0
+
+    def _emit_prepare(done_p: int, msg: str) -> None:
+        if monitor is None or prep_total <= 0:
+            return
+        frac = min(1.0, done_p / prep_total)
+        monitor.emit(
+            PackProgress(
+                overall_done=285 + int(frac * 35),
+                overall_total=1000,
+                step_done=done_p,
+                step_total=prep_total,
+                phase="Preparing Scenes",
+                message=msg,
+            )
+        )
+
     results: list[tuple[SceneInput, SceneScanResult | None]] = []
     for idx, ((_, items, full_scan_tuple, info_lookup), label) in enumerate(
         zip(pending, labels)
@@ -615,16 +808,38 @@ def partition_and_scan_scenes(
                 variants=variants,
             )
         elif info_lookup is not None:
+            _emit_prepare(
+                prep_done,
+                f"Preparing scene {prep_done + 1}/{prep_total} ({label})...",
+            )
             scan_res = _scan_scene_with_pre_infos(
                 scene_in, info_lookup, config.max_workers
             )
+            prep_done += 1
+            _emit_prepare(prep_done, f"Prepared {prep_done}/{prep_total} scene(s)")
         else:
             scan_res = None
         results.append((scene_in, scan_res))
+
+    if monitor is not None and prep_total == 0:
+        monitor.emit(
+            PackProgress(
+                overall_done=320,
+                overall_total=1000,
+                step_done=total_imgs,
+                step_total=total_imgs,
+                phase="Partitioning Scenes",
+                message=f"Partitioned into {len(pending)} scene(s)",
+            )
+        )
     return results
 
 
-def scan_scene(scene_input: SceneInput, max_workers: int | None = None) -> SceneScanResult:
+def scan_scene(
+    scene_input: SceneInput,
+    max_workers: int | None = None,
+    on_progress: Callable[[float], None] | None = None,
+) -> SceneScanResult:
     """Run Pass 1 parallel streaming scan to build the 1-bit active mask and metadata.
 
     Peak memory is bounded by the worker concurrency rather than total variant count N.
@@ -632,6 +847,7 @@ def scan_scene(scene_input: SceneInput, max_workers: int | None = None) -> Scene
     Args:
         scene_input: SceneInput holding images of identical dimensions.
         max_workers: Optional worker thread count for parallel decoding.
+        on_progress: Optional callback receiving completion fraction in [0.0, 1.0].
 
     Returns:
         SceneScanResult containing storage_channels, ever_changed mask, reference canvas,
@@ -647,6 +863,8 @@ def scan_scene(scene_input: SceneInput, max_workers: int | None = None) -> Scene
 
     variants_info: list[ScannedVariantInfo | None] = [None] * len(entries)
     variants_info[0] = _to_scanned_info(0, first)
+    if on_progress is not None:
+        on_progress(1.0 / max(1, len(entries)))
 
     if len(entries) > 1:
         workers = _resolve_io_workers(max_workers, len(entries) - 1)
@@ -667,6 +885,8 @@ def scan_scene(scene_input: SceneInput, max_workers: int | None = None) -> Scene
                         all_opaque = False
                     ever_changed |= diff
                     variants_info[idx] = info
+                if on_progress is not None:
+                    on_progress(end / len(entries))
 
     storage_channels = 3 if all_opaque else 4
     ref_canvas = (
@@ -690,6 +910,7 @@ def build_active_matrix(
     ram_budget_bytes: int,
     max_workers: int | None = None,
     temp_dir: str | Path | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> ActiveMatrix:
     """Run Pass 2 extracting only ever_changed pixels into a compact (N, M) uint32 matrix.
 
@@ -703,6 +924,7 @@ def build_active_matrix(
         max_workers: Optional thread pool size for parallel image reading.
         temp_dir: Optional directory for memmap spillover (falls back to the
             PACKNG_TEMP_DIR environment variable, then system temp).
+        on_progress: Optional callback receiving completion fraction in [0.0, 1.0].
 
     Returns:
         ActiveMatrix holding packed uint32 pixel values for all active coordinates.
@@ -768,6 +990,8 @@ def build_active_matrix(
                 for fut in futures:
                     row_idx, packed_row = fut.result()
                     matrix[row_idx] = packed_row
+                if on_progress is not None:
+                    on_progress(end / max(1, num_variants))
     except BaseException:
         if isinstance(matrix, np.memmap):
             mm_handle = getattr(matrix, "_mmap", None)
@@ -791,6 +1015,7 @@ def extract_base_and_supports(
     chunk_size: int = _CHUNK_PIXELS,
     max_workers: int | None = None,
     run_store_budget_bytes: int = 0,
+    on_progress: Callable[[float], None] | None = None,
 ) -> SupportDecomposition:
     """Compute exact global medoid, tie-broken modal base, and support bitmasks.
 
@@ -804,6 +1029,7 @@ def extract_base_and_supports(
         chunk_size: Number of pixel columns processed per vectorized chunk.
         max_workers: Optional worker thread count for parallel chunk sorting.
         run_store_budget_bytes: Optional RAM budget for retaining compact non-base runs.
+        on_progress: Optional callback receiving completion fraction in [0.0, 1.0].
 
     Returns:
         SupportDecomposition with medoid_index, base_active, exact mask_counts,
@@ -811,6 +1037,8 @@ def extract_base_and_supports(
     """
     num_variants, num_active = active.data.shape
     if num_active == 0:
+        if on_progress is not None:
+            on_progress(1.0)
         return SupportDecomposition(
             medoid_index=0,
             base_active=np.empty(0, dtype=np.uint32),
@@ -882,12 +1110,15 @@ def extract_base_and_supports(
                 store_vals_parts.clear()
                 store_gids_parts.clear()
 
+    total_ranges = max(1, len(ranges))
     if workers <= 1 or len(ranges) == 1:
-        for start, end in ranges:
+        for r_idx, (start, end) in enumerate(ranges, start=1):
             sub_t = np.ascontiguousarray(active.data[:, start:end].T, dtype=np.uint32)
             _merge_chunk(
                 _extract_single_pass_chunk(sub_t, start, word_luts, keep_store)
             )
+            if on_progress is not None:
+                on_progress(0.95 * (r_idx / total_ranges))
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for batch_start in range(0, len(ranges), workers):
@@ -920,6 +1151,9 @@ def extract_base_and_supports(
                     ]
                 for fut in futures:
                     _merge_chunk(fut.result())
+                if on_progress is not None:
+                    done_ranges = min(total_ranges, batch_start + len(batch))
+                    on_progress(0.95 * (done_ranges / total_ranges))
 
     medoid_idx = int(np.argmax(agree))
 
@@ -988,6 +1222,8 @@ def extract_base_and_supports(
                 id_to_mask=id_to_mask,
             )
 
+    if on_progress is not None:
+        on_progress(1.0)
     return SupportDecomposition(
         medoid_index=medoid_idx,
         base_active=base_active,
@@ -997,11 +1233,26 @@ def extract_base_and_supports(
     )
 
 
+def _make_sub_progress(
+    on_progress: Callable[[float], None] | None, lo: float, hi: float
+) -> Callable[[float], None] | None:
+    if on_progress is None:
+        return None
+    span = hi - lo
+
+    def _cb(frac: float) -> None:
+        clamped = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+        on_progress(lo + span * clamped)
+
+    return _cb
+
+
 def factorize_scene(
     scene_input: SceneInput,
     scene_id: str,
     config: PackConfig,
     pre_scan: SceneScanResult | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> FactorizedScene:
     """Run full streaming scan, factorization, Z-order occlusion merging, and UI inference.
 
@@ -1010,15 +1261,28 @@ def factorize_scene(
         scene_id: Canonical scene identifier (e.g. 'S000').
         config: PackConfig controlling thresholds, RAM budget, and workers.
         pre_scan: Optional precomputed SceneScanResult from partition_and_scan_scenes.
+        on_progress: Optional callback receiving completion fraction in [0.0, 1.0].
 
     Returns:
         FactorizedScene ready for layer encoding and manifest assembly.
     """
-    scan = (
-        pre_scan
-        if pre_scan is not None
-        else scan_scene(scene_input, max_workers=config.max_workers)
-    )
+    if on_progress is not None:
+        on_progress(0.0)
+    if pre_scan is not None:
+        scan = pre_scan
+        mat_lo, mat_hi = 0.0, 0.35
+        sup_lo, sup_hi = 0.35, 0.80
+        patch_lo, patch_hi = 0.80, 0.96
+    else:
+        scan = scan_scene(
+            scene_input,
+            max_workers=config.max_workers,
+            on_progress=_make_sub_progress(on_progress, 0.0, 0.25),
+        )
+        mat_lo, mat_hi = 0.25, 0.50
+        sup_lo, sup_hi = 0.50, 0.82
+        patch_lo, patch_hi = 0.82, 0.96
+
     width, height = scene_input.width, scene_input.height
     channels = scan.storage_channels
     canvas_spec = CanvasSpec(width=width, height=height, storage_channels=channels)
@@ -1036,6 +1300,8 @@ def factorize_scene(
             pixel_count=width * height,
             support_variants=all_var_tuple,
         )
+        if on_progress is not None:
+            on_progress(1.0)
         return FactorizedScene(
             scene_id=scene_id,
             label=scene_input.label,
@@ -1052,12 +1318,14 @@ def factorize_scene(
         ram_budget_bytes=config.ram_budget_bytes,
         max_workers=config.max_workers,
         temp_dir=config.temp_dir,
+        on_progress=_make_sub_progress(on_progress, mat_lo, mat_hi),
     )
     try:
         decomp = extract_base_and_supports(
             active,
             max_workers=config.max_workers,
             run_store_budget_bytes=config.ram_budget_bytes,
+            on_progress=_make_sub_progress(on_progress, sup_lo, sup_hi),
         )
         base_canvas = scan.reference_canvas.copy()
         _unpack_pixels_into_canvas(
@@ -1068,12 +1336,15 @@ def factorize_scene(
             channels,
         )
 
-        delta_patches, variant_layers, mask_bboxes = _build_delta_patches(
-            scene_id=scene_id,
-            active=active,
-            decomp=decomp,
-            canvas_spec=canvas_spec,
-            config=config,
+        delta_patches, variant_layers, mask_bboxes = _build_delta_patches_impl(
+            _DeltaBuildContext(
+                scene_id=scene_id,
+                active=active,
+                decomp=decomp,
+                canvas_spec=canvas_spec,
+                config=config,
+            ),
+            on_progress=_make_sub_progress(on_progress, patch_lo, patch_hi),
         )
     finally:
         active.close()
@@ -1095,6 +1366,8 @@ def factorize_scene(
         mask_bboxes=mask_bboxes,
         relative_paths=[v.relative_path for v in scan.variants],
     )
+    if on_progress is not None:
+        on_progress(1.0)
 
     return FactorizedScene(
         scene_id=scene_id,
@@ -1620,6 +1893,15 @@ def _extract_chunk_runs(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _DeltaBuildContext:
+    scene_id: str
+    active: ActiveMatrix
+    decomp: SupportDecomposition
+    canvas_spec: CanvasSpec
+    config: PackConfig
+
+
 def _build_delta_patches(
     scene_id: str,
     active: ActiveMatrix,
@@ -1627,6 +1909,26 @@ def _build_delta_patches(
     canvas_spec: CanvasSpec,
     config: PackConfig,
 ) -> tuple[list[RawLayerPatch], list[list[str]], dict[int, BBox]]:
+    return _build_delta_patches_impl(
+        _DeltaBuildContext(
+            scene_id=scene_id,
+            active=active,
+            decomp=decomp,
+            canvas_spec=canvas_spec,
+            config=config,
+        )
+    )
+
+
+def _build_delta_patches_impl(
+    ctx: _DeltaBuildContext,
+    on_progress: Callable[[float], None] | None = None,
+) -> tuple[list[RawLayerPatch], list[list[str]], dict[int, BBox]]:
+    scene_id = ctx.scene_id
+    active = ctx.active
+    decomp = ctx.decomp
+    canvas_spec = ctx.canvas_spec
+    config = ctx.config
     num_variants, num_active = active.data.shape
     num_words = (num_variants + 63) // 64
     canvas_area = canvas_spec.width * canvas_spec.height
@@ -1651,6 +1953,8 @@ def _build_delta_patches(
         major_set=major_set,
         num_words=num_words,
     )
+    if on_progress is not None:
+        on_progress(0.25)
 
     layer_ys: dict[int, list[np.ndarray]] = defaultdict(list)
     layer_xs: dict[int, list[np.ndarray]] = defaultdict(list)
@@ -1667,12 +1971,17 @@ def _build_delta_patches(
             absorb_map=absorb_map,
             outputs=(layer_ys, layer_xs, layer_vals, resid_ys, resid_xs, resid_vals),
         )
+        if on_progress is not None:
+            on_progress(0.55)
     else:
-        for start in range(0, num_active, _CHUNK_PIXELS):
+        total_chunks = max(1, (num_active + _CHUNK_PIXELS - 1) // _CHUNK_PIXELS)
+        for c_idx, start in enumerate(range(0, num_active, _CHUNK_PIXELS), start=1):
             end = min(num_active, start + _CHUNK_PIXELS)
             sub = np.asarray(active.data[:, start:end], dtype=np.uint32)
             chunk_runs = _extract_chunk_runs(sub, decomp.medoid_index, num_words)
             if len(chunk_runs.nonbase_cols) == 0:
+                if on_progress is not None:
+                    on_progress(0.25 + 0.30 * (c_idx / total_chunks))
                 continue
 
             unique_ints, inv_idx = _unique_masks_to_ints(
@@ -1694,6 +2003,8 @@ def _build_delta_patches(
 
             nm_positions = np.flatnonzero(~run_is_major)
             if len(nm_positions) == 0:
+                if on_progress is not None:
+                    on_progress(0.25 + 0.30 * (c_idx / total_chunks))
                 continue
 
             col_majors: dict[int, list[int]] = defaultdict(list)
@@ -1748,12 +2059,18 @@ def _build_delta_patches(
                 resid_xs[var_idx].append(xs_chunk[idx_arr])
                 resid_vals[var_idx].append(chunk_runs.nonbase_vals[idx_arr])
 
+            if on_progress is not None:
+                on_progress(0.25 + 0.30 * (c_idx / total_chunks))
+
     topo_masks = _topological_mask_order(z_dag, major_masks, decomp.mask_counts)
 
     mask_bboxes: dict[int, BBox] = {}
     pending_layers: list[_PendingLogicalLayer] = []
+    plan_total = max(1, len(topo_masks) + num_variants)
+    plan_done = 0
 
     for mask in topo_masks:
+        plan_done += 1
         if mask not in layer_ys:
             continue
         ys_all = np.concatenate(layer_ys.pop(mask))
@@ -1771,8 +2088,11 @@ def _build_delta_patches(
                 plan=plan,
             )
         )
+        if on_progress is not None:
+            on_progress(0.55 + 0.25 * (plan_done / plan_total))
 
     for var_idx in range(num_variants):
+        plan_done += 1
         if not resid_ys[var_idx]:
             continue
         ys_all = np.concatenate(resid_ys[var_idx])
@@ -1796,6 +2116,8 @@ def _build_delta_patches(
                 plan=plan,
             )
         )
+        if on_progress is not None:
+            on_progress(0.55 + 0.25 * (plan_done / plan_total))
 
     area_curves = [
         {k: snap[0] for k, snap in layer.plan.snapshots.items()}
@@ -1807,8 +2129,11 @@ def _build_delta_patches(
     variant_layer_ids: list[list[str]] = [[] for _ in range(num_variants)]
     layer_counter = 1
     z_counter = 0
+    total_pending = max(1, len(pending_layers))
 
-    for pending, chosen_k in zip(pending_layers, chosen_ks):
+    for p_idx, (pending, chosen_k) in enumerate(
+        zip(pending_layers, chosen_ks), start=1
+    ):
         sub_patches = _rasterize_from_split_plan(
             pending, chosen_k, canvas_spec.storage_channels
         )
@@ -1830,7 +2155,11 @@ def _build_delta_patches(
             z_counter += 1
             for v_idx in pending.support:
                 variant_layer_ids[v_idx].append(lid)
+        if on_progress is not None:
+            on_progress(0.80 + 0.20 * (p_idx / total_pending))
 
+    if on_progress is not None:
+        on_progress(1.0)
     return patches, variant_layer_ids, mask_bboxes
 
 
@@ -2592,7 +2921,10 @@ def _cluster_same_resolution_bucket(
 
 
 def _cluster_and_scan_bucket(
-    items: list[DiscoveredImage], config: PackConfig
+    items: list[DiscoveredImage],
+    config: PackConfig,
+    on_scan_batch: Callable[[int], None] | None = None,
+    on_cluster_frac: Callable[[float], None] | None = None,
 ) -> list[
     tuple[
         list[DiscoveredImage],
@@ -2613,6 +2945,8 @@ def _cluster_and_scan_bucket(
     fps[0] = _compute_fingerprint_from_pixels(ref_pixels)
     infos[0] = _to_scanned_info(0, first)
     opaques[0] = all_opaque
+    if on_scan_batch is not None:
+        on_scan_batch(1)
 
     workers = _resolve_io_workers(config.max_workers, count - 1)
 
@@ -2637,10 +2971,14 @@ def _cluster_and_scan_bucket(
                 if not opaque:
                     all_opaque = False
                 ever_changed |= diff
+            if on_scan_batch is not None:
+                on_scan_batch(end - start)
 
     final_fps = [fp for fp in fps if fp is not None]
     final_infos = [info for info in infos if info is not None]
-    index_groups = _cluster_fingerprints(final_fps, config)
+    index_groups = _cluster_fingerprints(
+        final_fps, config, on_progress=on_cluster_frac
+    )
 
     if len(index_groups) == 1:
         storage_channels = 3 if all_opaque else 4
@@ -2725,7 +3063,9 @@ def _scan_scene_with_pre_infos(
 
 
 def _cluster_fingerprints(
-    fps: list[_SceneFingerprint], config: PackConfig
+    fps: list[_SceneFingerprint],
+    config: PackConfig,
+    on_progress: Callable[[float], None] | None = None,
 ) -> list[list[int]]:
     count = len(fps)
     edge_mat = np.stack([fp.edge_vec for fp in fps], axis=0)
@@ -2763,7 +3103,19 @@ def _cluster_fingerprints(
 
     # Borderline edge_sim or gradient-orientation matches must pass a fast affine
     # overlay check so unrelated full-page narration/text frames never chain scenes.
+    last_pct = -1
+
+    def _report_frac(frac: float) -> None:
+        nonlocal last_pct
+        if on_progress is None:
+            return
+        pct = int(min(1.0, max(0.0, frac)) * 100)
+        if pct > last_pct:
+            last_pct = pct
+            on_progress(min(1.0, max(0.0, frac)))
+
     has_unmerged = len({_find(idx) for idx in range(count)}) > 1
+    exact_start = 0.0
     if has_unmerged and config.scene_edge_threshold < 1.0:
         cand_mask = np.triu(edge_sim >= config.scene_edge_threshold, k=1) & ~direct_mask
         ori_threshold = (
@@ -2775,11 +3127,21 @@ def _cluster_fingerprints(
         )
         cand_mask |= np.triu(ori_sim >= ori_threshold, k=1) & ~direct_mask
         cand_rows, cand_cols = np.nonzero(cand_mask)
-        for i_idx, j_idx in zip(cand_rows.tolist(), cand_cols.tolist()):
-            if _find(i_idx) == _find(j_idx):
-                continue
-            if _pair_passes_affine_overlay(fps[i_idx], fps[j_idx]):
-                _union(i_idx, j_idx)
+        total_cands = len(cand_rows)
+        if total_cands > 0:
+            exact_start = 0.2
+            stride = max(1, total_cands // 20)
+            for c_pos, (i_idx, j_idx) in enumerate(
+                zip(cand_rows.tolist(), cand_cols.tolist()), start=1
+            ):
+                if _find(i_idx) != _find(j_idx) and _pair_passes_affine_overlay(
+                    fps[i_idx], fps[j_idx]
+                ):
+                    _union(i_idx, j_idx)
+                if on_progress is not None and (
+                    c_pos % stride == 0 or c_pos == total_cands
+                ):
+                    _report_frac(exact_start * (c_pos / total_cands))
         has_unmerged = len({_find(idx) for idx in range(count)}) > 1
 
     # Check whether any cross-component pairs still need exact pixel-diff verification
@@ -2820,10 +3182,16 @@ def _cluster_fingerprints(
             c_thr = config.scene_diff_threshold
             batch_size = 16
 
+        total_pairs = max(1, count * (count - 1) // 2)
+        exact_span = 1.0 - exact_start
+
         for i in range(count):
             root_i = _find(i)
             cand_js = [j for j in range(i + 1, count) if _find(j) != root_i]
             if not cand_js:
+                if on_progress is not None:
+                    done_pairs = (i + 1) * (2 * count - i - 2) // 2
+                    _report_frac(exact_start + exact_span * (done_pairs / total_pairs))
                 continue
             tex_i = tex_mat[i]
             w_i = white_mat[i]
@@ -2889,6 +3257,11 @@ def _cluster_fingerprints(
                     if diff <= config.scene_diff_threshold:
                         _union(i, j)
 
+            if on_progress is not None:
+                done_pairs = (i + 1) * (2 * count - i - 2) // 2
+                _report_frac(exact_start + exact_span * (done_pairs / total_pairs))
+
+    _report_frac(1.0)
     comps: dict[int, list[int]] = defaultdict(list)
     for idx in range(count):
         comps[_find(idx)].append(idx)
@@ -3112,6 +3485,7 @@ def _scan_resolution_bucket(
     items: list[DiscoveredImage],
     max_workers: int | None,
     retain_canvas: bool = True,
+    on_batch: Callable[[int], None] | None = None,
 ) -> _ScannedResBucket:
     count = len(items)
     first = load_image(items[0])
@@ -3132,6 +3506,8 @@ def _scan_resolution_bucket(
         fingerprint=first_fp,
         thumb_256=first_thumb,
     )
+    if on_batch is not None:
+        on_batch(1)
 
     if count > 1:
         workers = _resolve_io_workers(max_workers, count - 1)
@@ -3164,6 +3540,8 @@ def _scan_resolution_bucket(
                     records[idx] = rec
                     if ever_changed is not None and diff is not None:
                         ever_changed |= diff
+                if on_batch is not None:
+                    on_batch(end - start)
 
     final_records = [r for r in records if r is not None]
     return _ScannedResBucket(
@@ -3407,15 +3785,21 @@ def _curate_lossy_reencodes_in_bucket(
 def _curate_lower_res_buckets(
     scanned_buckets: dict[tuple[int, int], _ScannedResBucket],
     curated: list[CuratedDuplicate],
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     ordered_keys = sorted(
         scanned_buckets.keys(), key=lambda wh: (wh[0] * wh[1], wh[0]), reverse=True
     )
+    total_keys = max(1, len(ordered_keys))
     kept_higher: list[_ScannedResBucket] = []
+    if on_progress is not None:
+        on_progress(0, total_keys)
 
-    for key in ordered_keys:
+    for b_idx, key in enumerate(ordered_keys, start=1):
         lo_bucket = scanned_buckets[key]
         if not lo_bucket.records:
+            if on_progress is not None:
+                on_progress(b_idx, total_keys)
             continue
         lo_w, lo_h = lo_bucket.width, lo_bucket.height
         lo_area = lo_w * lo_h
@@ -3431,6 +3815,8 @@ def _curate_lower_res_buckets(
         ]
         if not eligible_hi:
             kept_higher.append(lo_bucket)
+            if on_progress is not None:
+                on_progress(b_idx, total_keys)
             continue
 
         downscaled_cache: dict[tuple[Path, bool], np.ndarray] = {}
@@ -3491,6 +3877,8 @@ def _curate_lower_res_buckets(
         lo_bucket.records = survivors
         if survivors:
             kept_higher.append(lo_bucket)
+        if on_progress is not None:
+            on_progress(b_idx, total_keys)
 
 
 def _build_dedupe_coarse_matrix(records: list[_CuratedScanRecord]) -> np.ndarray:

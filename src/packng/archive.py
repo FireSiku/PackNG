@@ -10,7 +10,13 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +47,7 @@ if TYPE_CHECKING:
         SceneInput,
         SceneScanResult,
     )
+
 from packng.io_image import (
     SUPPORTED_EXTENSIONS,
     compute_pixel_sha256,
@@ -703,15 +710,14 @@ def pack_inputs(
     completed_scenes = 0
 
     def _emit_encode(
-        scene_weight: int,
-        sub_frac: float,
+        work_pos: float,
         step_done: int,
         step_total: int,
         msg: str,
+        step_is_percent: bool = False,
     ) -> None:
         if monitor is None:
             return
-        work_pos = completed_work + scene_weight * sub_frac
         overall = 320 + int(min(1.0, work_pos / total_work) * encode_span)
         monitor.emit(
             PackProgress(
@@ -721,6 +727,7 @@ def pack_inputs(
                 step_total=step_total,
                 phase="Encoding Scenes",
                 message=msg,
+                step_is_percent=step_is_percent,
             )
         )
 
@@ -741,59 +748,96 @@ def pack_inputs(
                 nested_cfg = replace(cfg, zstd_workers=1, max_workers=1)
                 small_total = len(small_idxs)
                 small_done = 0
+                _emit_encode(
+                    float(completed_work),
+                    0,
+                    small_total,
+                    f"Encoding small scenes (0/{small_total})...",
+                )
+                pending_small = iter(small_idxs)
+                in_flight: dict[Future[_EncodedSceneBundle], int] = {}
                 with ThreadPoolExecutor(max_workers=pool_workers) as pool:
-                    for start in range(0, len(small_idxs), pool_workers):
+                    for _ in range(pool_workers):
+                        next_idx = next(pending_small, None)
+                        if next_idx is None:
+                            break
+                        fut = pool.submit(
+                            _factorize_and_encode_scene,
+                            next_idx,
+                            scene_pairs[next_idx][0],
+                            scene_pairs[next_idx][1],
+                            nested_cfg,
+                        )
+                        in_flight[fut] = next_idx
+
+                    while in_flight:
                         if monitor is not None:
                             monitor.check_cancelled()
-                        batch = small_idxs[start : start + pool_workers]
-                        _emit_encode(
-                            0,
-                            0.0,
-                            small_done,
-                            small_total,
-                            f"Encoding small scenes {small_done + 1}..{min(small_total, small_done + len(batch))}/{small_total}...",
+                        done_futs, _ = wait(
+                            in_flight.keys(), return_when=FIRST_COMPLETED
                         )
-                        futures = [
-                            pool.submit(
-                                _factorize_and_encode_scene,
-                                s_idx,
-                                scene_pairs[s_idx][0],
-                                scene_pairs[s_idx][1],
-                                nested_cfg,
-                            )
-                            for s_idx in batch
-                        ]
-                        for s_idx, fut in zip(batch, futures):
+                        for fut in done_futs:
+                            s_idx = in_flight.pop(fut)
                             bundle = fut.result()
-                            s_weight = len(scene_pairs[s_idx][0].images)
-                            scene_pairs[s_idx] = (scene_pairs[s_idx][0], None)
+                            s_in = scene_pairs[s_idx][0]
+                            s_weight = len(s_in.images)
+                            scene_pairs[s_idx] = (s_in, None)
                             writer.add_scene(s_idx, bundle)
                             completed_work += s_weight
                             completed_scenes += 1
                             small_done += 1
-                        _emit_encode(
-                            0,
-                            0.0,
-                            small_done,
-                            small_total,
-                            f"Encoded {completed_scenes}/{total_scenes} scene(s)",
-                        )
+                            _emit_encode(
+                                float(completed_work),
+                                small_done,
+                                small_total,
+                                f"Scene {completed_scenes}/{total_scenes} ({s_in.label}): "
+                                f"Small scene ({small_done}/{small_total})",
+                            )
+                            next_idx = next(pending_small, None)
+                            if next_idx is not None:
+                                next_fut = pool.submit(
+                                    _factorize_and_encode_scene,
+                                    next_idx,
+                                    scene_pairs[next_idx][0],
+                                    scene_pairs[next_idx][1],
+                                    nested_cfg,
+                                )
+                                in_flight[next_fut] = next_idx
             else:
                 for s_idx in small_idxs:
                     if monitor is not None:
                         monitor.check_cancelled()
                     s_input, pre_scan = scene_pairs[s_idx]
-                    _emit_encode(
-                        0,
-                        0.0,
-                        completed_scenes,
-                        total_scenes,
-                        f"Encoding scene {completed_scenes + 1}/{total_scenes} ({s_input.label})...",
+                    s_weight = len(s_input.images)
+                    scene_num = completed_scenes + 1
+                    base_work = float(completed_work)
+
+                    def _on_small_layer(
+                        done_l: int,
+                        total_l: int,
+                        lbl: str = s_input.label,
+                        s_num: int = scene_num,
+                        weight: int = s_weight,
+                        start_w: float = base_work,
+                    ) -> None:
+                        _emit_encode(
+                            start_w + weight * (done_l / max(1, total_l)),
+                            done_l,
+                            total_l,
+                            f"Scene {s_num}/{total_scenes} ({lbl}): Encoding layer {done_l}/{total_l}",
+                        )
+
+                    small_cbs = (
+                        _SceneEncodeCallbacks(on_layer=_on_small_layer)
+                        if monitor is not None
+                        else None
                     )
-                    bundle = _factorize_and_encode_scene(s_idx, s_input, pre_scan, cfg)
+                    bundle = _factorize_and_encode_scene(
+                        s_idx, s_input, pre_scan, cfg, callbacks=small_cbs
+                    )
                     scene_pairs[s_idx] = (s_input, None)
                     writer.add_scene(s_idx, bundle)
-                    completed_work += len(s_input.images)
+                    completed_work += s_weight
                     completed_scenes += 1
 
             for s_idx in large_idxs:
@@ -802,13 +846,32 @@ def pack_inputs(
                 s_input, pre_scan = scene_pairs[s_idx]
                 s_weight = len(s_input.images)
                 scene_num = completed_scenes + 1
-                _emit_encode(
-                    s_weight,
-                    0.0,
-                    0,
-                    0,
-                    f"Factorizing scene {scene_num}/{total_scenes} ({s_input.label}, {s_weight} variants)...",
-                )
+                base_work = float(completed_work)
+                last_fact_pct = -1
+
+                def _on_factorize(
+                    frac: float,
+                    lbl: str = s_input.label,
+                    s_num: int = scene_num,
+                    weight: int = s_weight,
+                    start_w: float = base_work,
+                ) -> None:
+                    nonlocal last_fact_pct
+                    if monitor is None:
+                        return
+                    monitor.check_cancelled()
+                    clamped = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+                    pct = int(clamped * 100)
+                    if pct <= last_fact_pct:
+                        return
+                    last_fact_pct = pct
+                    _emit_encode(
+                        start_w + weight * (0.3 * clamped),
+                        pct,
+                        100,
+                        f"Scene {s_num}/{total_scenes} ({lbl}): Factorizing {weight} variants",
+                        step_is_percent=True,
+                    )
 
                 def _on_layer(
                     done_l: int,
@@ -816,18 +879,25 @@ def pack_inputs(
                     lbl: str = s_input.label,
                     s_num: int = scene_num,
                     weight: int = s_weight,
+                    start_w: float = base_work,
                 ) -> None:
                     _emit_encode(
-                        weight,
-                        0.3 + 0.7 * (done_l / max(1, total_l)),
+                        start_w + weight * (0.3 + 0.7 * (done_l / max(1, total_l))),
                         done_l,
                         total_l,
-                        f"Scene {s_num}/{total_scenes} ({lbl}): encoding layer {done_l}/{total_l}",
+                        f"Scene {s_num}/{total_scenes} ({lbl}): Encoding layer {done_l}/{total_l}",
                     )
 
-                layer_cb = _on_layer if monitor is not None else None
+                scene_cbs = (
+                    _SceneEncodeCallbacks(
+                        on_factorize=_on_factorize,
+                        on_layer=_on_layer,
+                    )
+                    if monitor is not None
+                    else None
+                )
                 bundle = _factorize_and_encode_scene(
-                    s_idx, s_input, pre_scan, cfg, on_layer=layer_cb
+                    s_idx, s_input, pre_scan, cfg, callbacks=scene_cbs
                 )
                 scene_pairs[s_idx] = (s_input, None)
                 writer.add_scene(s_idx, bundle)
@@ -1261,17 +1331,31 @@ def _verify_small_scene_payloads(
     return len(scene.variants)
 
 
+@dataclass(frozen=True, slots=True)
+class _SceneEncodeCallbacks:
+    on_factorize: Callable[[float], None] | None = None
+    on_layer: Callable[[int, int], None] | None = None
+
+
 def _factorize_and_encode_scene(
     scene_idx: int,
     scene_input: SceneInput,
     pre_scan: SceneScanResult | None,
     config: PackConfig,
-    on_layer: Callable[[int, int], None] | None = None,
+    callbacks: _SceneEncodeCallbacks | None = None,
 ) -> _EncodedSceneBundle:
     from packng.analyzer import factorize_scene
 
     scene_id = f"S{scene_idx:03d}"
-    factorized = factorize_scene(scene_input, scene_id, config, pre_scan=pre_scan)
+    on_factorize = callbacks.on_factorize if callbacks is not None else None
+    on_layer = callbacks.on_layer if callbacks is not None else None
+    factorized = factorize_scene(
+        scene_input,
+        scene_id,
+        config,
+        pre_scan=pre_scan,
+        on_progress=on_factorize,
+    )
     encoded_base, encoded_deltas = _encode_scene_layers(
         factorized, config, on_layer=on_layer
     )

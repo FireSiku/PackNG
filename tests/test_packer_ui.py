@@ -356,3 +356,146 @@ def test_viewer_opens_directly_on_anchored_default_variant(
         assert win._last_state.variant_index == 7
     finally:
         win.close()
+
+
+def test_progress_messages_unified_and_determinate_during_factorization(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """Factorizing and encoding use unified Scene prefixes and determinate step bars."""
+    _ensure_qapp()
+    events: list[PackProgress] = []
+    out_arc = outputs_root / "progress_unified_format.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        out_arc,
+        PackConfig(compression_level=3, verify_after_pack=True),
+        monitor=ProgressMonitor(on_progress=events.append),
+    )
+
+    # Overall progress is strictly non-decreasing and finishes at 1000
+    overall_vals = [ev.overall_done for ev in events]
+    assert overall_vals == sorted(overall_vals)
+    assert overall_vals[-1] == 1000
+
+    # No indeterminate marquee bars after initial Discovering Images
+    post_discover = [ev for ev in events if ev.phase != "Discovering Images"]
+    assert post_discover
+    assert all(ev.step_total > 0 for ev in post_discover)
+
+    fact_events = [
+        ev for ev in events if ": Factorizing " in ev.message and ev.phase == "Encoding Scenes"
+    ]
+    enc_events = [
+        ev for ev in events if ": Encoding layer " in ev.message and ev.phase == "Encoding Scenes"
+    ]
+    assert len(fact_events) >= 2
+    assert len(enc_events) >= 2
+    assert all(ev.message.startswith("Scene 1/1 (") for ev in fact_events)
+    assert all(ev.message.startswith("Scene 1/1 (") for ev in enc_events)
+    assert all(ev.step_is_percent is True and ev.step_total == 100 for ev in fact_events)
+    assert [ev.step_done for ev in fact_events] == sorted(
+        ev.step_done for ev in fact_events
+    )
+    assert all(ev.step_is_percent is False for ev in enc_events)
+
+    # Verify PackProgressDialog switches step bar format cleanly based on step_is_percent
+    dlg = PackProgressDialog.__new__(PackProgressDialog)
+    from PySide6.QtWidgets import QLabel, QProgressBar
+
+    QDialog_init = PackProgressDialog.__mro__[1].__init__
+    QDialog_init(dlg)
+    dlg._overall_bar = QProgressBar(dlg)
+    dlg._step_phase_label = QLabel(dlg)
+    dlg._step_detail_label = QLabel(dlg)
+    dlg._step_bar = QProgressBar(dlg)
+    try:
+        dlg.apply_progress(fact_events[0])
+        assert dlg._step_bar.format() == "%p%"
+        assert dlg._step_bar.maximum() == 100
+        dlg.apply_progress(enc_events[0])
+        assert dlg._step_bar.format() == "%v / %m (%p%)"
+    finally:
+        dlg.close()
+
+
+def test_multi_scene_progress_smooth_scanning_clustering_and_small_scenes(
+    outputs_root: Path,
+) -> None:
+    """Multi-scene packing reports per-image scan/cluster and per-scene small-scene progress."""
+    import numpy as np
+    from PIL import Image
+
+    src_dir = outputs_root / "ds_progress_multiscene"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(12345)
+
+    # Create 4 distinct 2-image small scenes + 1 distinct 4-image large scene (12 images, 1 res)
+    for sc in range(4):
+        base = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+        Image.fromarray(base, mode="RGB").save(src_dir / f"small_{sc:02d}_a.png")
+        alt = base.copy()
+        alt[10:26, 10:26] = (sc * 60 + 20) % 256
+        Image.fromarray(alt, mode="RGB").save(src_dir / f"small_{sc:02d}_b.png")
+
+    large_base = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+    for v_idx in range(4):
+        frame = large_base.copy()
+        if v_idx & 1:
+            frame[8:28, 8:28] = (200, 30, 30)
+        if v_idx & 2:
+            frame[60:84, 60:84] = (30, 30, 200)
+        Image.fromarray(frame, mode="RGB").save(src_dir / f"large_00_v{v_idx}.png")
+
+    for label, dedupe_on in (("dedupe_on", True), ("dedupe_off", False)):
+        events: list[PackProgress] = []
+        out_arc = outputs_root / f"progress_multiscene_{label}.packng"
+        cfg = PackConfig(
+            compression_level=3,
+            verify_after_pack=True,
+            max_workers=4,
+            dedupe_exact=dedupe_on,
+            dedupe_lower_res=dedupe_on,
+            dedupe_lossy_reencodes=dedupe_on,
+        )
+        stats = pack_inputs(
+            [src_dir],
+            out_arc,
+            cfg,
+            monitor=ProgressMonitor(on_progress=events.append),
+        )
+        assert stats.scene_count == 5
+        assert stats.variant_count == 12
+
+        overall_vals = [ev.overall_done for ev in events]
+        assert overall_vals == sorted(overall_vals)
+        assert overall_vals[-1] == 1000
+
+        post_discover = [ev for ev in events if ev.phase != "Discovering Images"]
+        assert all(ev.step_total > 0 for ev in post_discover)
+
+        # Clustering is measured in images (12), not resolution buckets (1)
+        cluster_evs = [ev for ev in events if ev.phase == "Partitioning Scenes"]
+        assert cluster_evs
+        assert all(ev.step_total == 12 for ev in cluster_evs)
+
+        # Split scenes report Preparing Scenes progress
+        prep_evs = [ev for ev in events if ev.phase == "Preparing Scenes"]
+        assert len(prep_evs) >= 2
+
+        # Parallel small scenes tick one by one (1, 2, 3, 4) rather than batch-jumping
+        small_done_vals = [
+            ev.step_done
+            for ev in events
+            if ev.phase == "Encoding Scenes" and "Small scene (" in ev.message
+        ]
+        assert small_done_vals == [1, 2, 3, 4]
+
+        # Large scene uses unified prefix for both factorizing and encoding
+        assert any(
+            ev.message.startswith("Scene 5/5 (") and ": Factorizing 4 variants" in ev.message
+            for ev in events
+        )
+        assert any(
+            ev.message.startswith("Scene 5/5 (") and ": Encoding layer " in ev.message
+            for ev in events
+        )

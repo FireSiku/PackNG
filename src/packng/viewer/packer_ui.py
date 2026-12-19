@@ -538,7 +538,9 @@ class PackProgressDialog(QDialog):
             self._step_bar.setValue(
                 max(0, min(progress.step_done, progress.step_total))
             )
-            self._step_bar.setFormat("%v / %m (%p%)")
+            self._step_bar.setFormat(
+                "%p%" if progress.step_is_percent else "%v / %m (%p%)"
+            )
 
     def _update_elapsed(self) -> None:
         secs = int(time.perf_counter() - self._start_time)
