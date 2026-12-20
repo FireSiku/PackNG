@@ -17,10 +17,7 @@ from packng.archive import PackngArchive
 from packng.codecs import (
     JXL_LARGE_LAYER_AREA,
     CompactDecodedLayer,
-    compact_pixels_to_rgba_layer,
-    decode_jxl_layer,
-    decode_png_layer,
-    decode_zstf_compact,
+    decode_layer_compact,
 )
 from packng.models import (
     ArchiveManifest,
@@ -1382,33 +1379,9 @@ def _decode_payload_to_compact(
     canvas_dims: tuple[int, int],
     jxl_threads: int = 1,
 ) -> CompactDecodedLayer:
-    canvas_w, canvas_h = canvas_dims
-    if layer.codec == "zstd-filtered":
-        entry = decode_zstf_compact(
-            payload, layer.bbox.x, layer.bbox.y, canvas_w, canvas_h
-        )
-    elif layer.codec == "png":
-        pixels, mask = decode_png_layer(payload, mask_bytes, layer.mode)
-        entry = compact_pixels_to_rgba_layer(
-            pixels, mask, layer.bbox.x, layer.bbox.y, canvas_dims
-        )
-    elif layer.codec == "jxl-lossless":
-        pixels, mask = decode_jxl_layer(
-            payload, mask_bytes, layer.mode, numthreads=jxl_threads
-        )
-        entry = compact_pixels_to_rgba_layer(
-            pixels, mask, layer.bbox.x, layer.bbox.y, canvas_dims
-        )
-    else:
-        raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
-
-    expected_shape = (layer.bbox.height, layer.bbox.width)
-    if (entry.height, entry.width) != expected_shape:
-        raise ValueError(
-            f"Layer {layer.layer_id} decoded shape {(entry.height, entry.width)} "
-            f"mismatches bbox {expected_shape}"
-        )
-    return entry
+    return decode_layer_compact(
+        layer, payload, mask_bytes, canvas_dims, jxl_threads=jxl_threads
+    )
 
 
 def _expand_compact_entry(

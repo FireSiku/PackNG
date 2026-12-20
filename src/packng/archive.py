@@ -33,14 +33,12 @@ from packng.codecs import (
     JXL_LARGE_LAYER_AREA,
     CompactDecodedLayer,
     ZstfEncodeOptions,
-    compact_pixels_to_rgba_layer,
-    decode_jxl_layer,
-    decode_png_layer,
-    decode_zstf,
-    decode_zstf_compact,
+    decode_layer_compact,
+    decode_layer_pixels,
     encode_jxl_layer,
     encode_png_layer,
     encode_zstf,
+    expand_base_to_rgba,
     resolved_jxl_effort,
 )
 
@@ -70,7 +68,6 @@ from packng.models import (
     BatchItemResult,
     CanvasSpec,
     ControlGroup,
-    LayerMode,
     LayerSpec,
     PackConfig,
     PackProgress,
@@ -375,24 +372,7 @@ class PackngArchive:
             ValueError: If the layer codec or payload is invalid.
         """
         payload, mask_bytes = self.read_layer_payloads(layer)
-        if layer.codec == "zstd-filtered":
-            pixels, mask = decode_zstf(payload)
-        elif layer.codec == "png":
-            pixels, mask = decode_png_layer(payload, mask_bytes, layer.mode)
-        elif layer.codec == "jxl-lossless":
-            pixels, mask = decode_jxl_layer(
-                payload, mask_bytes, layer.mode, numthreads=0
-            )
-        else:
-            raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
-
-        expected_shape = (layer.bbox.height, layer.bbox.width)
-        if pixels.shape[:2] != expected_shape:
-            raise ValueError(
-                f"Layer {layer.layer_id} decoded shape {pixels.shape[:2]} "
-                f"mismatches bbox {expected_shape}"
-            )
-        return pixels, mask
+        return decode_layer_pixels(layer, payload, mask_bytes, jxl_threads=0)
 
     def reconstruct_variant(self, scene_idx: int, variant_idx: int) -> np.ndarray:
         """Reconstruct a single variant canvas in internal storage channel format.
@@ -496,14 +476,8 @@ class PackngArchive:
             if monitor is not None:
                 monitor.check_cancelled()
             base_pixels, _ = self.decode_layer(scene.base_layer)
-            canvas_w = scene.canvas.width
-            canvas_h = scene.canvas.height
-            if base_pixels.shape[2] == 4:
-                base_rgba = np.ascontiguousarray(base_pixels)
-            else:
-                base_rgba = np.empty((canvas_h, canvas_w, 4), dtype=np.uint8)
-                base_rgba[:, :, :3] = base_pixels
-                base_rgba[:, :, 3] = 255
+            canvas_dims = (scene.canvas.width, scene.canvas.height)
+            base_rgba = expand_base_to_rgba(base_pixels)
 
             layer_map = scene.layer_map()
             raw_items = [
@@ -515,31 +489,9 @@ class PackngArchive:
                 jxl_threads: int = 1,
             ) -> tuple[str, CompactDecodedLayer]:
                 lyr, payload, mask_bytes = item
-                if lyr.codec == "zstd-filtered":
-                    compact = decode_zstf_compact(
-                        payload, lyr.bbox.x, lyr.bbox.y, canvas_w, canvas_h
-                    )
-                elif lyr.codec == "png":
-                    pix, msk = decode_png_layer(payload, mask_bytes, lyr.mode)
-                    compact = compact_pixels_to_rgba_layer(
-                        pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
-                    )
-                elif lyr.codec == "jxl-lossless":
-                    pix, msk = decode_jxl_layer(
-                        payload, mask_bytes, lyr.mode, numthreads=jxl_threads
-                    )
-                    compact = compact_pixels_to_rgba_layer(
-                        pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
-                    )
-                else:
-                    raise ValueError(f"Unsupported layer codec: {lyr.codec!r}")
-                if (compact.height, compact.width) != (lyr.bbox.height, lyr.bbox.width):
-                    raise ValueError(
-                        f"Layer {lyr.layer_id} decoded shape "
-                        f"{(compact.height, compact.width)} mismatches bbox "
-                        f"{(lyr.bbox.height, lyr.bbox.width)}"
-                    )
-                return lyr.layer_id, compact
+                return lyr.layer_id, decode_layer_compact(
+                    lyr, payload, mask_bytes, canvas_dims, jxl_threads=jxl_threads
+                )
 
             decoded_layers: dict[str, CompactDecodedLayer] = {}
             mt_jxl_items = [
@@ -577,34 +529,19 @@ class PackngArchive:
                     for lid, compact in pool.map(_decode_compact_item, pool_items):
                         decoded_layers[lid] = compact
 
-            def _verify_variant(variant: VariantSpec) -> None:
-                canvas = base_rgba.copy()
-                canvas_u32 = canvas.view(np.uint32).ravel()
-                ordered = sorted(
-                    (layer_map[lid] for lid in variant.layer_ids),
-                    key=lambda item: item.z_order,
+            def _verify_one(variant: VariantSpec) -> None:
+                _verify_scene_variant(
+                    scene, base_rgba, layer_map, decoded_layers, variant
                 )
-                for lyr in ordered:
-                    _apply_compact_layer_to_rgba(
-                        canvas, canvas_u32, lyr, decoded_layers[lyr.layer_id]
-                    )
-                export_arr = convert_canvas_to_export_mode(canvas, variant.export_mode)
-                digest = compute_pixel_sha256(export_arr)
-                if digest != variant.pixel_sha256:
-                    raise ValueError(
-                        f"SHA-256 mismatch in scene {scene.scene_id} variant "
-                        f"{variant.variant_id} ({variant.relative_path}): "
-                        f"expected {variant.pixel_sha256}, got {digest}"
-                    )
 
             if len(scene.variants) <= 2 or max_workers <= 1:
                 for variant in scene.variants:
-                    _verify_variant(variant)
+                    _verify_one(variant)
             else:
                 with ThreadPoolExecutor(
                     max_workers=min(max_workers, len(scene.variants))
                 ) as pool:
-                    for _ in pool.map(_verify_variant, scene.variants):
+                    for _ in pool.map(_verify_one, scene.variants):
                         pass
             verified += len(scene.variants)
             _emit_verify(
@@ -1324,6 +1261,33 @@ def export_ora(
     return warnings
 
 
+def _verify_scene_variant(
+    scene: SceneSpec,
+    base_rgba: np.ndarray,
+    layer_map: dict[str, LayerSpec],
+    decoded_layers: dict[str, CompactDecodedLayer],
+    variant: VariantSpec,
+) -> None:
+    canvas = base_rgba.copy()
+    canvas_u32 = canvas.view(np.uint32).ravel()
+    ordered = sorted(
+        (layer_map[lid] for lid in variant.layer_ids),
+        key=lambda entry: entry.z_order,
+    )
+    for lyr in ordered:
+        _apply_compact_layer_to_rgba(
+            canvas, canvas_u32, lyr, decoded_layers[lyr.layer_id]
+        )
+    export_arr = convert_canvas_to_export_mode(canvas, variant.export_mode)
+    digest = compute_pixel_sha256(export_arr)
+    if digest != variant.pixel_sha256:
+        raise ValueError(
+            f"SHA-256 mismatch in scene {scene.scene_id} variant "
+            f"{variant.variant_id} ({variant.relative_path}): "
+            f"expected {variant.pixel_sha256}, got {digest}"
+        )
+
+
 def _verify_small_scene_payloads(
     item: tuple[
         SceneSpec,
@@ -1332,72 +1296,21 @@ def _verify_small_scene_payloads(
     ],
 ) -> int:
     scene, (base_payload, base_mask), raw_deltas = item
-    if scene.base_layer.codec == "zstd-filtered":
-        base_pixels, _ = decode_zstf(base_payload)
-    elif scene.base_layer.codec == "png":
-        base_pixels, _ = decode_png_layer(base_payload, base_mask, scene.base_layer.mode)
-    elif scene.base_layer.codec == "jxl-lossless":
-        base_pixels, _ = decode_jxl_layer(
-            base_payload, base_mask, scene.base_layer.mode, numthreads=1
+    base_pixels, _ = decode_layer_pixels(
+        scene.base_layer, base_payload, base_mask, jxl_threads=1
+    )
+    canvas_dims = (scene.canvas.width, scene.canvas.height)
+    base_rgba = expand_base_to_rgba(base_pixels)
+
+    decoded_layers = {
+        lyr.layer_id: decode_layer_compact(
+            lyr, payload, mask_bytes, canvas_dims, jxl_threads=1
         )
-    else:
-        raise ValueError(f"Unsupported layer codec: {scene.base_layer.codec!r}")
-
-    canvas_w = scene.canvas.width
-    canvas_h = scene.canvas.height
-    if base_pixels.shape[2] == 4:
-        base_rgba = np.ascontiguousarray(base_pixels)
-    else:
-        base_rgba = np.empty((canvas_h, canvas_w, 4), dtype=np.uint8)
-        base_rgba[:, :, :3] = base_pixels
-        base_rgba[:, :, 3] = 255
-
-    decoded_layers: dict[str, CompactDecodedLayer] = {}
-    for lyr, payload, mask_bytes in raw_deltas:
-        if lyr.codec == "zstd-filtered":
-            compact = decode_zstf_compact(
-                payload, lyr.bbox.x, lyr.bbox.y, canvas_w, canvas_h
-            )
-        elif lyr.codec == "png":
-            pix, msk = decode_png_layer(payload, mask_bytes, lyr.mode)
-            compact = compact_pixels_to_rgba_layer(
-                pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
-            )
-        elif lyr.codec == "jxl-lossless":
-            pix, msk = decode_jxl_layer(payload, mask_bytes, lyr.mode, numthreads=1)
-            compact = compact_pixels_to_rgba_layer(
-                pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
-            )
-        else:
-            raise ValueError(f"Unsupported layer codec: {lyr.codec!r}")
-        if (compact.height, compact.width) != (lyr.bbox.height, lyr.bbox.width):
-            raise ValueError(
-                f"Layer {lyr.layer_id} decoded shape "
-                f"{(compact.height, compact.width)} mismatches bbox "
-                f"{(lyr.bbox.height, lyr.bbox.width)}"
-            )
-        decoded_layers[lyr.layer_id] = compact
-
+        for lyr, payload, mask_bytes in raw_deltas
+    }
     layer_map = scene.layer_map()
     for variant in scene.variants:
-        canvas = base_rgba.copy()
-        canvas_u32 = canvas.view(np.uint32).ravel()
-        ordered = sorted(
-            (layer_map[lid] for lid in variant.layer_ids),
-            key=lambda entry: entry.z_order,
-        )
-        for lyr in ordered:
-            _apply_compact_layer_to_rgba(
-                canvas, canvas_u32, lyr, decoded_layers[lyr.layer_id]
-            )
-        export_arr = convert_canvas_to_export_mode(canvas, variant.export_mode)
-        digest = compute_pixel_sha256(export_arr)
-        if digest != variant.pixel_sha256:
-            raise ValueError(
-                f"SHA-256 mismatch in scene {scene.scene_id} variant "
-                f"{variant.variant_id} ({variant.relative_path}): "
-                f"expected {variant.pixel_sha256}, got {digest}"
-            )
+        _verify_scene_variant(scene, base_rgba, layer_map, decoded_layers, variant)
     return len(scene.variants)
 
 
@@ -1482,69 +1395,33 @@ def _encode_scene_layers(
     def _encode_one(patch: RawLayerPatch) -> _EncodedLayerResult:
         if config.codec == "zstd-filtered":
             payload = encode_zstf(patch.pixels, patch.mask, options=zstd_opts)
-            mode: LayerMode = "opaque" if patch.mask is None else "masked_copy"
-            path = f"layers/{patch.layer_id}.zstf"
-            spec = LayerSpec(
-                layer_id=patch.layer_id,
-                layer_type="copy",
-                role=patch.role,
-                codec="zstd-filtered",
-                mode=mode,
-                path=path,
-                mask_path=None,
-                bbox=patch.bbox,
-                z_order=patch.z_order,
-                pixel_count=patch.pixel_count,
-                compressed_bytes=len(payload),
-                support_variants=patch.support_variants,
-            )
-            return _EncodedLayerResult(spec=spec, payload=payload, mask_payload=None)
-
-        if config.codec == "jxl-lossless":
+            mask_bytes: bytes | None = None
+            mode_str: str = "opaque" if patch.mask is None else "masked_copy"
+            ext = "zstf"
+        elif config.codec == "jxl-lossless":
             payload, mask_bytes, mode_str = encode_jxl_layer(
                 patch.pixels,
                 patch.mask,
                 effort=jxl_effort,
                 numthreads=jxl_threads,
             )
-            path = f"layers/{patch.layer_id}.jxl"
-            mask_path = (
-                f"layers/{patch.layer_id}.mask.jxl"
-                if mask_bytes is not None
-                else None
+            ext = "jxl"
+        else:
+            payload, mask_bytes, mode_str = encode_png_layer(
+                patch.pixels, patch.mask, compress_level=png_level
             )
-            total_bytes = len(payload) + (
-                len(mask_bytes) if mask_bytes is not None else 0
-            )
-            spec = LayerSpec(
-                layer_id=patch.layer_id,
-                layer_type="copy",
-                role=patch.role,
-                codec="jxl-lossless",
-                mode=mode_str,  # type: ignore[arg-type]
-                path=path,
-                mask_path=mask_path,
-                bbox=patch.bbox,
-                z_order=patch.z_order,
-                pixel_count=patch.pixel_count,
-                compressed_bytes=total_bytes,
-                support_variants=patch.support_variants,
-            )
-            return _EncodedLayerResult(
-                spec=spec, payload=payload, mask_payload=mask_bytes
-            )
+            ext = "png"
 
-        payload, mask_bytes, mode_str = encode_png_layer(
-            patch.pixels, patch.mask, compress_level=png_level
+        path = f"layers/{patch.layer_id}.{ext}"
+        mask_path = (
+            f"layers/{patch.layer_id}.mask.{ext}" if mask_bytes is not None else None
         )
-        path = f"layers/{patch.layer_id}.png"
-        mask_path = f"layers/{patch.layer_id}.mask.png" if mask_bytes is not None else None
         total_bytes = len(payload) + (len(mask_bytes) if mask_bytes is not None else 0)
         spec = LayerSpec(
             layer_id=patch.layer_id,
             layer_type="copy",
             role=patch.role,
-            codec="png",
+            codec=config.codec,
             mode=mode_str,  # type: ignore[arg-type]
             path=path,
             mask_path=mask_path,

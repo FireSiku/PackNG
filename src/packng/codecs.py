@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
+from packng.models import LayerSpec
+
 try:
     import imagecodecs
 except ImportError:
@@ -631,6 +633,115 @@ def decode_jxl_layer(
         return pixels, mask_arr != 0
 
     raise ValueError(f"Unsupported JXL layer mode: {mode!r}")
+
+
+def expand_base_to_rgba(pixels: np.ndarray) -> np.ndarray:
+    """Convert an RGB or RGBA base canvas to a contiguous (H, W, 4) RGBA uint8 array.
+
+    Args:
+        pixels: Decoded uint8 base canvas of shape (H, W, 3) or (H, W, 4).
+
+    Returns:
+        Contiguous uint8 array of shape (H, W, 4).
+    """
+    if pixels.shape[2] == 4:
+        return np.ascontiguousarray(pixels)
+    height, width = pixels.shape[:2]
+    rgba = np.empty((height, width, 4), dtype=np.uint8)
+    rgba[:, :, :3] = pixels
+    rgba[:, :, 3] = 255
+    return rgba
+
+
+def decode_layer_pixels(
+    layer: LayerSpec,
+    payload: bytes,
+    mask_bytes: bytes | None = None,
+    jxl_threads: int = 0,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Decode any supported PackNG layer payload to dense pixels and optional mask.
+
+    Args:
+        layer: LayerSpec describing codec, mode, and expected bounding box.
+        payload: Primary compressed layer payload bytes.
+        mask_bytes: Optional separate mask payload bytes (for PNG/JXL masked_copy).
+        jxl_threads: Thread count passed to libjxl when codec is 'jxl-lossless'.
+
+    Returns:
+        Tuple of (pixels uint8 array (H, W, C), optional boolean mask (H, W)).
+
+    Raises:
+        ValueError: If the codec is unsupported or decoded shape mismatches bbox.
+    """
+    if layer.codec == "zstd-filtered":
+        pixels, mask = decode_zstf(payload)
+    elif layer.codec == "png":
+        pixels, mask = decode_png_layer(payload, mask_bytes, layer.mode)
+    elif layer.codec == "jxl-lossless":
+        pixels, mask = decode_jxl_layer(
+            payload, mask_bytes, layer.mode, numthreads=jxl_threads
+        )
+    else:
+        raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
+
+    expected_shape = (layer.bbox.height, layer.bbox.width)
+    if pixels.shape[:2] != expected_shape:
+        raise ValueError(
+            f"Layer {layer.layer_id} decoded shape {pixels.shape[:2]} "
+            f"mismatches bbox {expected_shape}"
+        )
+    return pixels, mask
+
+
+def decode_layer_compact(
+    layer: LayerSpec,
+    payload: bytes,
+    mask_bytes: bytes | None,
+    canvas_dims: tuple[int, int],
+    jxl_threads: int = 1,
+) -> CompactDecodedLayer:
+    """Decode any supported PackNG layer payload into a CompactDecodedLayer.
+
+    Args:
+        layer: LayerSpec describing codec, mode, and expected bounding box.
+        payload: Primary compressed layer payload bytes.
+        mask_bytes: Optional separate mask payload bytes.
+        canvas_dims: Full scene canvas dimensions as (width, height).
+        jxl_threads: Thread count passed to libjxl when codec is 'jxl-lossless'.
+
+    Returns:
+        Validated CompactDecodedLayer ready for fast compositing or verification.
+
+    Raises:
+        ValueError: If the codec is unsupported or decoded shape mismatches bbox.
+    """
+    canvas_w, canvas_h = canvas_dims
+    if layer.codec == "zstd-filtered":
+        compact = decode_zstf_compact(
+            payload, layer.bbox.x, layer.bbox.y, canvas_w, canvas_h
+        )
+    elif layer.codec == "png":
+        pix, msk = decode_png_layer(payload, mask_bytes, layer.mode)
+        compact = compact_pixels_to_rgba_layer(
+            pix, msk, layer.bbox.x, layer.bbox.y, canvas_dims
+        )
+    elif layer.codec == "jxl-lossless":
+        pix, msk = decode_jxl_layer(
+            payload, mask_bytes, layer.mode, numthreads=jxl_threads
+        )
+        compact = compact_pixels_to_rgba_layer(
+            pix, msk, layer.bbox.x, layer.bbox.y, canvas_dims
+        )
+    else:
+        raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
+
+    expected_shape = (layer.bbox.height, layer.bbox.width)
+    if (compact.height, compact.width) != expected_shape:
+        raise ValueError(
+            f"Layer {layer.layer_id} decoded shape "
+            f"{(compact.height, compact.width)} mismatches bbox {expected_shape}"
+        )
+    return compact
 
 
 def _validate_patch_inputs(pixels: np.ndarray, mask: np.ndarray | None) -> None:
