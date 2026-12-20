@@ -13,7 +13,8 @@ import orjson
 FORMAT_MAGIC: bytes = b"PACKNG/1\n"
 FORMAT_VERSION: int = 1
 
-CodecName = Literal["zstd-filtered", "png"]
+CodecName = Literal["zstd-filtered", "png", "jxl-lossless"]
+SUPPORTED_CODECS: tuple[CodecName, ...] = ("zstd-filtered", "png", "jxl-lossless")
 LayerType = Literal["copy"]
 LayerRole = Literal["base", "shared", "residual", "fixup"]
 LayerMode = Literal["opaque", "masked_copy", "alpha_key"]
@@ -186,7 +187,7 @@ class LayerSpec:
     def __post_init__(self) -> None:
         if self.layer_type != "copy":
             raise ValueError(f"Unsupported layer_type in v1: {self.layer_type!r}")
-        if self.codec not in ("zstd-filtered", "png"):
+        if self.codec not in SUPPORTED_CODECS:
             raise ValueError(f"Unsupported codec: {self.codec!r}")
         if self.mode not in ("opaque", "masked_copy", "alpha_key"):
             raise ValueError(f"Unsupported layer mode: {self.mode!r}")
@@ -218,7 +219,7 @@ class LayerSpec:
         if role not in ("base", "shared", "residual", "fixup"):
             raise ValueError(f"Unsupported layer role: {role!r}")
         codec = _as_str(data["codec"], "layer.codec")
-        if codec not in ("zstd-filtered", "png"):
+        if codec not in SUPPORTED_CODECS:
             raise ValueError(f"Unsupported codec: {codec!r}")
         mode = _as_str(data["mode"], "layer.mode")
         if mode not in ("opaque", "masked_copy", "alpha_key"):
@@ -547,7 +548,7 @@ class PackConfig:
     temp_dir: str | None = None
 
     def __post_init__(self) -> None:
-        if self.codec not in ("zstd-filtered", "png"):
+        if self.codec not in SUPPORTED_CODECS:
             raise ValueError(f"Unsupported codec: {self.codec!r}")
         if not 0.0 <= self.scene_diff_threshold <= 1.0:
             raise ValueError("scene_diff_threshold must be between 0.0 and 1.0")

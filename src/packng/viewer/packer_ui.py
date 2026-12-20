@@ -188,6 +188,7 @@ class PackFolderDialog(QDialog):
         self._codec_combo = QComboBox(comp_group)
         self._codec_combo.addItem("Zstd-Filtered (Recommended)", "zstd-filtered")
         self._codec_combo.addItem("PNG Layers (Universal)", "png")
+        self._codec_combo.addItem("JPEG XL Lossless (Max RGB Density)", "jxl-lossless")
         self._codec_combo.currentIndexChanged.connect(self._on_codec_changed)
         comp_form.addRow("Layer Codec:", self._codec_combo)
 
@@ -305,7 +306,12 @@ class PackFolderDialog(QDialog):
     def build_config(self) -> PackConfig:
         """Build a validated PackConfig reflecting current dialog settings."""
         codec_val = str(self._codec_combo.currentData())
-        codec: CodecName = "png" if codec_val == "png" else "zstd-filtered"
+        if codec_val == "png":
+            codec: CodecName = "png"
+        elif codec_val == "jxl-lossless":
+            codec = "jxl-lossless"
+        else:
+            codec = "zstd-filtered"
         temp_text = self._temp_dir_edit.text().strip()
         return PackConfig(
             codec=codec,
@@ -348,6 +354,9 @@ class PackFolderDialog(QDialog):
         if codec == "png":
             self._level_spin.setRange(0, 9)
             self._level_spin.setValue(6)
+        elif codec == "jxl-lossless":
+            self._level_spin.setRange(1, 9)
+            self._level_spin.setValue(7)
         else:
             self._level_spin.setRange(1, 22)
             self._level_spin.setValue(12)

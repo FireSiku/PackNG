@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -29,14 +30,18 @@ from PIL import Image
 
 from packng import __version__
 from packng.codecs import (
+    JXL_LARGE_LAYER_AREA,
     CompactDecodedLayer,
     ZstfEncodeOptions,
     compact_pixels_to_rgba_layer,
+    decode_jxl_layer,
     decode_png_layer,
     decode_zstf,
     decode_zstf_compact,
+    encode_jxl_layer,
     encode_png_layer,
     encode_zstf,
+    resolved_jxl_effort,
 )
 
 if TYPE_CHECKING:
@@ -286,10 +291,13 @@ class PackngArchive:
         if not self.path.exists():
             raise FileNotFoundError(f"Archive not found: {archive_path}")
         self._zip = zipfile.ZipFile(self.path, mode="r")
+        self._zip_lock = threading.Lock()
+        self._closed = False
         try:
             self.manifest = self._read_and_validate_manifest()
         except Exception:
             self._zip.close()
+            self._closed = True
             raise
         self._blob_cache: dict[str, bytes] | None = None
 
@@ -306,28 +314,36 @@ class PackngArchive:
 
     def close(self) -> None:
         """Close the underlying ZIP file handle."""
-        self._zip.close()
+        with self._zip_lock:
+            if not self._closed:
+                self._zip.close()
+                self._closed = True
 
     def read_thumbnail(self) -> bytes | None:
         """Return raw PNG bytes of thumbnail.png if present in the archive."""
-        try:
-            return self._zip.read("thumbnail.png")
-        except KeyError:
-            return None
+        with self._zip_lock:
+            if self._closed:
+                return None
+            try:
+                return self._zip.read("thumbnail.png")
+            except KeyError:
+                return None
 
     def load_metadata_blobs(self) -> dict[str, bytes]:
         """Load and cache all deduplicated binary metadata blobs from meta/."""
         if self._blob_cache is None:
-            blobs: dict[str, bytes] = {}
-            for sha_hex, zip_path in self.manifest.metadata_blobs.items():
-                blobs[sha_hex] = self._zip.read(zip_path)
-            self._blob_cache = blobs
+            with self._zip_lock:
+                if self._blob_cache is None:
+                    blobs: dict[str, bytes] = {}
+                    for sha_hex, zip_path in self.manifest.metadata_blobs.items():
+                        blobs[sha_hex] = self._zip.read(zip_path)
+                    self._blob_cache = blobs
         return self._blob_cache
 
     def read_layer_payloads(self, layer: LayerSpec) -> tuple[bytes, bytes | None]:
         """Read raw compressed payload bytes for a layer without decoding.
 
-        Safe to call sequentially on the main thread before parallel worker decoding.
+        Thread-safe via internal ZIP lock.
 
         Args:
             layer: LayerSpec inside this archive.
@@ -335,10 +351,15 @@ class PackngArchive:
         Returns:
             Tuple of (primary_payload_bytes, optional_mask_payload_bytes).
         """
-        payload = self._zip.read(layer.path)
-        mask_bytes = (
-            self._zip.read(layer.mask_path) if layer.mask_path is not None else None
-        )
+        with self._zip_lock:
+            if self._closed:
+                raise ValueError(f"Archive {self.path} is closed")
+            payload = self._zip.read(layer.path)
+            mask_bytes = (
+                self._zip.read(layer.mask_path)
+                if layer.mask_path is not None
+                else None
+            )
         return payload, mask_bytes
 
     def decode_layer(self, layer: LayerSpec) -> tuple[np.ndarray, np.ndarray | None]:
@@ -353,14 +374,15 @@ class PackngArchive:
         Raises:
             ValueError: If the layer codec or payload is invalid.
         """
-        payload = self._zip.read(layer.path)
+        payload, mask_bytes = self.read_layer_payloads(layer)
         if layer.codec == "zstd-filtered":
             pixels, mask = decode_zstf(payload)
         elif layer.codec == "png":
-            mask_bytes = (
-                self._zip.read(layer.mask_path) if layer.mask_path is not None else None
-            )
             pixels, mask = decode_png_layer(payload, mask_bytes, layer.mode)
+        elif layer.codec == "jxl-lossless":
+            pixels, mask = decode_jxl_layer(
+                payload, mask_bytes, layer.mode, numthreads=0
+            )
         else:
             raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
 
@@ -490,6 +512,7 @@ class PackngArchive:
 
             def _decode_compact_item(
                 item: tuple[LayerSpec, bytes, bytes | None],
+                jxl_threads: int = 1,
             ) -> tuple[str, CompactDecodedLayer]:
                 lyr, payload, mask_bytes = item
                 if lyr.codec == "zstd-filtered":
@@ -498,6 +521,13 @@ class PackngArchive:
                     )
                 elif lyr.codec == "png":
                     pix, msk = decode_png_layer(payload, mask_bytes, lyr.mode)
+                    compact = compact_pixels_to_rgba_layer(
+                        pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
+                    )
+                elif lyr.codec == "jxl-lossless":
+                    pix, msk = decode_jxl_layer(
+                        payload, mask_bytes, lyr.mode, numthreads=jxl_threads
+                    )
                     compact = compact_pixels_to_rgba_layer(
                         pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
                     )
@@ -511,13 +541,41 @@ class PackngArchive:
                     )
                 return lyr.layer_id, compact
 
-            if len(raw_items) <= 2 or max_workers <= 1:
-                decoded_layers = dict(_decode_compact_item(it) for it in raw_items)
+            decoded_layers: dict[str, CompactDecodedLayer] = {}
+            mt_jxl_items = [
+                it
+                for it in raw_items
+                if it[0].codec == "jxl-lossless"
+                and (
+                    it[0].bbox.area >= JXL_LARGE_LAYER_AREA
+                    or len(raw_items) <= 2
+                )
+            ]
+            pool_items = [
+                it
+                for it in raw_items
+                if not (
+                    it[0].codec == "jxl-lossless"
+                    and (
+                        it[0].bbox.area >= JXL_LARGE_LAYER_AREA
+                        or len(raw_items) <= 2
+                    )
+                )
+            ]
+            for it in mt_jxl_items:
+                lid, compact = _decode_compact_item(it, jxl_threads=0)
+                decoded_layers[lid] = compact
+
+            if len(pool_items) <= 2 or max_workers <= 1:
+                for it in pool_items:
+                    lid, compact = _decode_compact_item(it, jxl_threads=1)
+                    decoded_layers[lid] = compact
             else:
                 with ThreadPoolExecutor(
-                    max_workers=min(max_workers, len(raw_items))
+                    max_workers=min(max_workers, len(pool_items))
                 ) as pool:
-                    decoded_layers = dict(pool.map(_decode_compact_item, raw_items))
+                    for lid, compact in pool.map(_decode_compact_item, pool_items):
+                        decoded_layers[lid] = compact
 
             def _verify_variant(variant: VariantSpec) -> None:
                 canvas = base_rgba.copy()
@@ -742,7 +800,10 @@ def pack_inputs(
             if len(small_idxs) > 1 and workers > 1:
                 pool_workers = (
                     min(8, workers, len(small_idxs))
-                    if cfg.codec == "zstd-filtered" and cfg.compression_level >= 10
+                    if (
+                        (cfg.codec == "zstd-filtered" and cfg.compression_level >= 10)
+                        or cfg.codec == "jxl-lossless"
+                    )
                     else min(workers, len(small_idxs))
                 )
                 nested_cfg = replace(cfg, zstd_workers=1, max_workers=1)
@@ -1275,6 +1336,10 @@ def _verify_small_scene_payloads(
         base_pixels, _ = decode_zstf(base_payload)
     elif scene.base_layer.codec == "png":
         base_pixels, _ = decode_png_layer(base_payload, base_mask, scene.base_layer.mode)
+    elif scene.base_layer.codec == "jxl-lossless":
+        base_pixels, _ = decode_jxl_layer(
+            base_payload, base_mask, scene.base_layer.mode, numthreads=1
+        )
     else:
         raise ValueError(f"Unsupported layer codec: {scene.base_layer.codec!r}")
 
@@ -1295,6 +1360,11 @@ def _verify_small_scene_payloads(
             )
         elif lyr.codec == "png":
             pix, msk = decode_png_layer(payload, mask_bytes, lyr.mode)
+            compact = compact_pixels_to_rgba_layer(
+                pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
+            )
+        elif lyr.codec == "jxl-lossless":
+            pix, msk = decode_jxl_layer(payload, mask_bytes, lyr.mode, numthreads=1)
             compact = compact_pixels_to_rgba_layer(
                 pix, msk, lyr.bbox.x, lyr.bbox.y, (canvas_w, canvas_h)
             )
@@ -1390,11 +1460,24 @@ def _encode_scene_layers(
     all_patches: list[RawLayerPatch] = [scene.base_patch, *scene.delta_patches]
     total_layers = len(all_patches)
     use_pool = total_layers > 1 and workers > 1
+    pool_workers = (
+        min(8, workers, total_layers)
+        if (
+            (config.codec == "zstd-filtered" and config.compression_level >= 10)
+            or config.codec == "jxl-lossless"
+        )
+        else min(workers, total_layers)
+    )
     zstd_opts = ZstfEncodeOptions(
         level=config.compression_level,
         workers=1 if use_pool else config.zstd_workers,
     )
     png_level = max(0, min(9, config.compression_level))
+    jxl_effort = resolved_jxl_effort(config.compression_level)
+    if use_pool:
+        jxl_threads = max(1, workers // max(1, pool_workers))
+    else:
+        jxl_threads = config.zstd_workers if config.zstd_workers > 0 else 0
 
     def _encode_one(patch: RawLayerPatch) -> _EncodedLayerResult:
         if config.codec == "zstd-filtered":
@@ -1416,6 +1499,40 @@ def _encode_scene_layers(
                 support_variants=patch.support_variants,
             )
             return _EncodedLayerResult(spec=spec, payload=payload, mask_payload=None)
+
+        if config.codec == "jxl-lossless":
+            payload, mask_bytes, mode_str = encode_jxl_layer(
+                patch.pixels,
+                patch.mask,
+                effort=jxl_effort,
+                numthreads=jxl_threads,
+            )
+            path = f"layers/{patch.layer_id}.jxl"
+            mask_path = (
+                f"layers/{patch.layer_id}.mask.jxl"
+                if mask_bytes is not None
+                else None
+            )
+            total_bytes = len(payload) + (
+                len(mask_bytes) if mask_bytes is not None else 0
+            )
+            spec = LayerSpec(
+                layer_id=patch.layer_id,
+                layer_type="copy",
+                role=patch.role,
+                codec="jxl-lossless",
+                mode=mode_str,  # type: ignore[arg-type]
+                path=path,
+                mask_path=mask_path,
+                bbox=patch.bbox,
+                z_order=patch.z_order,
+                pixel_count=patch.pixel_count,
+                compressed_bytes=total_bytes,
+                support_variants=patch.support_variants,
+            )
+            return _EncodedLayerResult(
+                spec=spec, payload=payload, mask_payload=mask_bytes
+            )
 
         payload, mask_bytes, mode_str = encode_png_layer(
             patch.pixels, patch.mask, compress_level=png_level
@@ -1448,12 +1565,7 @@ def _encode_scene_layers(
         return encoded[0], encoded[1:]
 
     # Longest-processing-time-first ordering encodes base + deltas concurrently
-    # while bounding concurrent high-level Zstd contexts to <= 8 (no nested MT).
-    pool_workers = (
-        min(8, workers, total_layers)
-        if config.codec == "zstd-filtered" and config.compression_level >= 10
-        else min(workers, total_layers)
-    )
+    # while bounding concurrent high-level Zstd/JXL contexts to <= 8.
     order = sorted(
         range(total_layers),
         key=lambda i: all_patches[i].bbox.area,

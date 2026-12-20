@@ -11,11 +11,14 @@ from packng.codecs import (
     PRED_UP,
     ZstfEncodeOptions,
     compact_pixels_to_rgba_layer,
+    decode_jxl_layer,
     decode_png_layer,
     decode_zstf,
     decode_zstf_compact,
+    encode_jxl_layer,
     encode_png_layer,
     encode_zstf,
+    resolved_jxl_effort,
 )
 
 
@@ -197,3 +200,61 @@ def test_decode_zstf_compact_sparse_row_skip_and_empty_mask_bit_exact(
     assert empty_compact.flat_indices is not None
     assert len(empty_compact.flat_indices) == 0
     assert empty_compact.nbytes == 0
+
+
+def test_jxl_layer_roundtrip_opaque_alpha_key_and_masked_copy() -> None:
+    """Lossless JXL roundtrips RGB/RGBA opaque, alpha_key, and masked_copy bit-exactly."""
+    assert resolved_jxl_effort(12) == 7
+    assert resolved_jxl_effort(9) == 9
+    assert resolved_jxl_effort(0) == 1
+
+    rng = np.random.default_rng(314)
+    # 1. Opaque RGBA including non-zero RGB under alpha == 0
+    rgba = rng.integers(0, 256, size=(48, 64, 4), dtype=np.uint8)
+    rgba[0:8, 0:8, 3] = 0
+    rgba[0:8, 0:8, :3] = (123, 45, 67)
+    payload, mask_bytes, mode = encode_jxl_layer(rgba, mask=None, effort=5)
+    decoded, decoded_mask = decode_jxl_layer(payload, mask_bytes, mode)
+    assert mode == "opaque"
+    assert mask_bytes is None
+    assert decoded_mask is None
+    assert np.array_equal(decoded, rgba)
+
+    # 2. RGBA with all-opaque active mask -> single-file alpha_key
+    rgba_opaque = rng.integers(0, 256, size=(48, 64, 4), dtype=np.uint8)
+    rgba_opaque[:, :, 3] = 255
+    mask = np.zeros((48, 64), dtype=bool)
+    mask[10:30, 12:50] = True
+    payload_ak, mask_ak, mode_ak = encode_jxl_layer(rgba_opaque, mask=mask, effort=5)
+    dec_ak, dec_mask_ak = decode_jxl_layer(payload_ak, mask_ak, mode_ak)
+    assert mode_ak == "alpha_key"
+    assert mask_ak is None
+    assert dec_mask_ak is not None
+    assert np.array_equal(dec_mask_ak, mask)
+    assert np.array_equal(dec_ak[mask], rgba_opaque[mask])
+
+    # 3. RGB with mask (including pure black active pixels) -> masked_copy + 1-bit JXL mask
+    rgb = rng.integers(0, 256, size=(40, 52, 3), dtype=np.uint8)
+    rgb[5:12, 8:20] = (0, 0, 0)
+    rgb_mask = np.zeros((40, 52), dtype=bool)
+    rgb_mask[5:18, 8:28] = True
+    payload_mc, mask_mc, mode_mc = encode_jxl_layer(rgb, mask=rgb_mask, effort=5)
+    dec_mc, dec_mask_mc = decode_jxl_layer(payload_mc, mask_mc, mode_mc)
+    assert mode_mc == "masked_copy"
+    assert mask_mc is not None
+    assert dec_mask_mc is not None
+    assert np.array_equal(dec_mask_mc, rgb_mask)
+    assert np.array_equal(dec_mc[rgb_mask], rgb[rgb_mask])
+
+    # 4. Semi-transparent RGBA with alpha-decreasing active pixels -> masked_copy
+    rgba_semi = rng.integers(0, 256, size=(32, 32, 4), dtype=np.uint8)
+    rgba_semi[4:12, 4:12, 3] = 0
+    semi_mask = np.zeros((32, 32), dtype=bool)
+    semi_mask[4:16, 4:16] = True
+    payload_sm, mask_sm, mode_sm = encode_jxl_layer(rgba_semi, mask=semi_mask, effort=5)
+    dec_sm, dec_mask_sm = decode_jxl_layer(payload_sm, mask_sm, mode_sm)
+    assert mode_sm == "masked_copy"
+    assert mask_sm is not None
+    assert dec_mask_sm is not None
+    assert np.array_equal(dec_mask_sm, semi_mask)
+    assert np.array_equal(dec_sm[semi_mask], rgba_semi[semi_mask])

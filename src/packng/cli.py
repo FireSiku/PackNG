@@ -180,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
 def _add_pack_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--codec",
-        choices=("zstd-filtered", "png"),
+        choices=("zstd-filtered", "png", "jxl-lossless"),
         default="zstd-filtered",
         help="Layer payload codec (default: zstd-filtered).",
     )
@@ -188,7 +188,7 @@ def _add_pack_options(parser: argparse.ArgumentParser) -> None:
         "--level",
         type=int,
         default=12,
-        help="Compression level (Zstd 1-22 or PNG 0-9; default: 12).",
+        help="Compression level (Zstd 1-22, PNG 0-9, or JXL effort 1-9; default: 12/6/7).",
     )
     parser.add_argument(
         "--no-auto-split-scenes",
@@ -256,6 +256,8 @@ def _config_from_args(args: argparse.Namespace) -> PackConfig:
     level = int(args.level)
     if args.codec == "png" and level > 9:
         level = 6
+    elif args.codec == "jxl-lossless" and level > 9:
+        level = 7
     return PackConfig(
         codec=args.codec,
         compression_level=level,

@@ -15,6 +15,7 @@ dependencies = [
     "opencv-python>=4.10",
     "networkx>=3.0",
     "orjson>=3.10",
+    "imagecodecs>=2024.1",
     "backports.zstd>=1.0; python_version < '3.14'",
 ]
 

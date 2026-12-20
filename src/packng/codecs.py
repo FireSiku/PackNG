@@ -1,4 +1,4 @@
-"""Lossless pixel layer payload codecs (ZSTF and PNG) for PackNG."""
+"""Lossless pixel layer payload codecs (ZSTF, PNG, and JXL) for PackNG."""
 
 from __future__ import annotations
 
@@ -9,6 +9,11 @@ from dataclasses import dataclass
 
 import numpy as np
 from PIL import Image
+
+try:
+    import imagecodecs
+except ImportError:
+    imagecodecs = None  # type: ignore[assignment]
 
 try:
     from compression import zstd  # type: ignore[import-not-found]
@@ -27,6 +32,7 @@ PRED_SUB: int = 0x04
 PRED_UP: int = 0x08
 
 _MT_THRESHOLD_BYTES: int = 1_048_576
+JXL_LARGE_LAYER_AREA: int = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +487,150 @@ def decode_png_layer(
         return pixels, mask_arr != 0
 
     raise ValueError(f"Unsupported PNG layer mode: {mode!r}")
+
+
+def resolved_jxl_effort(level: int) -> int:
+    """Resolve a PackConfig compression_level into a valid JPEG XL effort (1-9).
+
+    Values above 9 (such as the Zstd default 12) map to libjxl's standard default
+    effort 7 to avoid inadvertently triggering slow effort-9 encoding.
+
+    Args:
+        level: Requested compression level from PackConfig.
+
+    Returns:
+        Integer effort in [1, 9].
+    """
+    if level > 9:
+        return 7
+    return max(1, level)
+
+
+def _require_imagecodecs() -> object:
+    if imagecodecs is None:
+        raise RuntimeError(
+            "The 'jxl-lossless' codec requires the 'imagecodecs' package. "
+            "Install it with: pip install imagecodecs"
+        )
+    return imagecodecs
+
+
+def encode_jxl_layer(
+    pixels: np.ndarray,
+    mask: np.ndarray | None = None,
+    effort: int = 7,
+    numthreads: int = 1,
+) -> tuple[bytes, bytes | None, str]:
+    """Encode an 8-bit RGB/RGBA patch into lossless JPEG XL layer payload(s).
+
+    Uses single-file 'alpha_key' mode whenever channels == 4 and every active pixel
+    has alpha == 255; otherwise uses 'masked_copy' with a compact 1-bit JXL mask.
+
+    Args:
+        pixels: uint8 array of shape (H, W, 3) or (H, W, 4).
+        mask: Optional boolean array of shape (H, W).
+        effort: JPEG XL encoder effort in [1, 9] (default: 7).
+        numthreads: libjxl thread count (1 for outer thread pool, 0 for auto).
+
+    Returns:
+        Tuple of (image_jxl_bytes, optional_mask_jxl_bytes, layer_mode_str).
+
+    Raises:
+        RuntimeError: If imagecodecs is not installed.
+        ValueError: If input pixel/mask shapes or dtypes are invalid.
+    """
+    _require_imagecodecs()
+    _validate_patch_inputs(pixels, mask)
+    eff = max(1, min(9, effort))
+    channels = pixels.shape[2]
+
+    if mask is None:
+        payload = imagecodecs.jpegxl_encode(
+            pixels,
+            lossless=True,
+            effort=eff,
+            numthreads=numthreads,
+            usecontainer=False,
+        )
+        return bytes(payload), None, "opaque"
+
+    work = np.where(mask[:, :, np.newaxis], pixels, np.uint8(0))
+    if channels == 4 and bool(np.all(pixels[:, :, 3][mask] == 255)):
+        payload = imagecodecs.jpegxl_encode(
+            work,
+            lossless=True,
+            effort=eff,
+            numthreads=numthreads,
+            usecontainer=False,
+        )
+        return bytes(payload), None, "alpha_key"
+
+    img_bytes = imagecodecs.jpegxl_encode(
+        work,
+        lossless=True,
+        effort=eff,
+        numthreads=numthreads,
+        usecontainer=False,
+    )
+    mask_bytes = imagecodecs.jpegxl_encode(
+        mask.view(np.uint8),
+        lossless=True,
+        effort=eff,
+        bitspersample=1,
+        numthreads=numthreads,
+        usecontainer=False,
+    )
+    return bytes(img_bytes), bytes(mask_bytes), "masked_copy"
+
+
+def decode_jxl_layer(
+    payload: bytes,
+    mask_payload: bytes | None,
+    mode: str,
+    numthreads: int = 1,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Decode lossless JPEG XL layer payload(s) into exact pixels and optional mask.
+
+    Args:
+        payload: JPEG XL codestream bytes.
+        mask_payload: Optional 1-bit JPEG XL mask bytes (required for 'masked_copy').
+        mode: Layer mode ('opaque', 'alpha_key', or 'masked_copy').
+        numthreads: libjxl decoder thread count (1 for worker pool, 0 for auto).
+
+    Returns:
+        Tuple of (pixels uint8 array of shape (H, W, C), optional boolean mask (H, W)).
+
+    Raises:
+        RuntimeError: If imagecodecs is not installed.
+        ValueError: If mode is unsupported, payload is corrupt, or mask mismatches.
+    """
+    _require_imagecodecs()
+    decoded = imagecodecs.jpegxl_decode(payload, numthreads=numthreads)
+    pixels = np.ascontiguousarray(decoded, dtype=np.uint8)
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+        raise ValueError(
+            f"Unexpected JXL layer decoded shape: {pixels.shape}"
+        )
+
+    if mode == "opaque":
+        return pixels, None
+    if mode == "alpha_key":
+        if pixels.shape[2] != 4:
+            raise ValueError("alpha_key JXL layer must have 4 channels (RGBA)")
+        return pixels, pixels[:, :, 3] != 0
+    if mode == "masked_copy":
+        if mask_payload is None:
+            raise ValueError("masked_copy JXL layer requires mask_payload")
+        mask_arr = imagecodecs.jpegxl_decode(mask_payload, numthreads=numthreads)
+        if mask_arr.ndim == 3 and mask_arr.shape[2] == 1:
+            mask_arr = mask_arr[:, :, 0]
+        if mask_arr.shape != pixels.shape[:2]:
+            raise ValueError(
+                f"JXL mask shape {mask_arr.shape} mismatches pixels {pixels.shape[:2]}"
+            )
+        return pixels, mask_arr != 0
+
+    raise ValueError(f"Unsupported JXL layer mode: {mode!r}")
 
 
 def _validate_patch_inputs(pixels: np.ndarray, mask: np.ndarray | None) -> None:

@@ -220,3 +220,13 @@ When `codec == "png"`, each layer references a standard lossless 8-bit PNG at `l
 - `mode == "opaque"`: Full RGB/RGBA PNG (used for `base_layer`).
 - `mode == "alpha_key"`: RGBA PNG where every active pixel has `alpha == 255` and inactive pixels have `(0, 0, 0, 0)`.
 - `mode == "masked_copy"`: RGB or RGBA PNG paired with a 1-bit grayscale PNG (`mode = "1"`) at `layer.mask_path` where non-zero mask pixels indicate replacement.
+
+---
+
+## 6. Lossless JPEG XL Layer Payload Format (`codec = "jxl-lossless"`)
+
+When `codec == "jxl-lossless"`, each layer references a standard lossless 8-bit JPEG XL (ISO/IEC 18181) codestream at `layer.path` (`layers/<layer_id>.jxl`):
+
+- `mode == "opaque"`: Full lossless 8-bit RGB or RGBA JPEG XL codestream (used for `base_layer`).
+- `mode == "alpha_key"`: Lossless 8-bit RGBA JPEG XL codestream where every active pixel has `alpha == 255` and inactive pixels are zeroed `(0, 0, 0, 0)`.
+- `mode == "masked_copy"`: Lossless 8-bit RGB or RGBA JPEG XL codestream paired with a 1-bit lossless JPEG XL mask at `layer.mask_path` (`layers/<layer_id>.mask.jxl`) where non-zero mask pixels indicate replacement.

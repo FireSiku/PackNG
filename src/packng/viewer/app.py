@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -757,6 +759,81 @@ class ImageCanvasView(QGraphicsView):
         self._highlight_item.setTransformationMode(mode)
 
 
+class _ScenePrefetcher:
+    """Single-worker background prefetcher warming neighbor scenes into LRU cache."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._cancel_event = threading.Event()
+        self._pending: tuple[ArchiveCompositor, tuple[int, ...]] | None = None
+        self._busy = False
+        self._stopped = False
+        self._thread = threading.Thread(
+            target=self._run, name="packng-scene-prefetch", daemon=True
+        )
+        self._thread.start()
+
+    def request(
+        self, compositor: ArchiveCompositor, scene_indices: tuple[int, ...]
+    ) -> None:
+        if not scene_indices:
+            return
+        with self._cond:
+            if self._stopped:
+                return
+            self._cancel_event.set()
+            self._pending = (compositor, scene_indices)
+            self._cond.notify_all()
+
+    def cancel_and_wait(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._pending = None
+            self._cancel_event.set()
+            deadline = time.monotonic() + timeout
+            while self._busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._pending = None
+            self._stopped = True
+            self._cancel_event.set()
+            self._cond.notify_all()
+        self._thread.join(timeout=3.0)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stopped:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                task = self._pending
+                self._pending = None
+                self._cancel_event.clear()
+                self._busy = True
+            try:
+                if task is not None:
+                    compositor, targets = task
+                    for sc_idx in targets:
+                        if self._cancel_event.is_set():
+                            break
+                        try:
+                            compositor.prefetch_scene(
+                                sc_idx, stop_event=self._cancel_event
+                            )
+                        except (OSError, ValueError, RuntimeError):
+                            break
+            finally:
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
+
+
 @dataclass(frozen=True, slots=True)
 class _DisplayedState:
     scene_index: int
@@ -805,6 +882,11 @@ class PackngViewerWindow(QMainWindow):
         self._layers_list_dirty: bool = False
         self._pending_active_layer_ids: tuple[str, ...] = ()
         self._variant_row_map: dict[int, int] = {}
+        self._prefetcher = _ScenePrefetcher()
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setSingleShot(True)
+        self._prefetch_timer.setInterval(50)
+        self._prefetch_timer.timeout.connect(self._trigger_neighbor_prefetch)
 
         self._canvas = ImageCanvasView(self)
         self.setCentralWidget(self._canvas)
@@ -840,8 +922,36 @@ class PackngViewerWindow(QMainWindow):
         ):
             QTimer.singleShot(0, self._canvas.fit_to_window)
 
+    def _stop_prefetch(self) -> None:
+        self._prefetch_timer.stop()
+        self._prefetcher.cancel_and_wait()
+
+    def _schedule_neighbor_prefetch(self) -> None:
+        if self._compositor is None or self._compositor.scene_count() <= 1:
+            return
+        self._prefetch_timer.start(50)
+
+    def _trigger_neighbor_prefetch(self) -> None:
+        if self._compositor is None:
+            return
+        total = self._compositor.scene_count()
+        if total <= 1:
+            return
+        targets: list[int] = []
+        if self._scene_idx + 1 < total:
+            targets.append(self._scene_idx + 1)
+        if self._scene_idx - 1 >= 0:
+            cur_scene = self._compositor.get_scene(self._scene_idx)
+            frame_bytes = cur_scene.canvas.width * cur_scene.canvas.height * 4
+            if frame_bytes * 4 <= self._compositor._composite_budget_bytes:
+                targets.append(self._scene_idx - 1)
+        if targets:
+            self._prefetcher.request(self._compositor, tuple(targets))
+
     def closeEvent(self, event: QEvent) -> None:
-        """Stop any background load worker and close open archive cleanly."""
+        """Stop any background load/prefetch workers and close open archive cleanly."""
+        self._prefetch_timer.stop()
+        self._prefetcher.shutdown()
         if self._load_worker is not None and self._load_worker.isRunning():
             self._load_worker.requestInterruption()
             self._load_worker.wait(3000)
@@ -966,6 +1076,7 @@ class PackngViewerWindow(QMainWindow):
     def _attach_loaded_archive(
         self, archive: PackngArchive, compositor: ArchiveCompositor
     ) -> None:
+        self._stop_prefetch()
         if self._archive is not None:
             self._archive.close()
         self._archive = archive
@@ -1304,6 +1415,7 @@ class PackngViewerWindow(QMainWindow):
         self._display_variant(
             default_v if default_v is not None else 0, reset_fit=reset_fit
         )
+        self._schedule_neighbor_prefetch()
 
     def _rebuild_controls_panel(self) -> None:
         if self._compositor is None:
@@ -2132,6 +2244,7 @@ class PackngViewerWindow(QMainWindow):
             return
         archive_path = self._archive.path
         updated_manifest = self._compositor.manifest
+        self._stop_prefetch()
         self._archive.close()
         try:
             update_manifest(archive_path, updated_manifest)
@@ -2171,6 +2284,7 @@ class PackngViewerWindow(QMainWindow):
             self._archive is not None
             and self._archive.path.resolve() == out_path.resolve()
         ):
+            self._stop_prefetch()
             self._archive.close()
             self._archive = None
             self._compositor = None

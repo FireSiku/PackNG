@@ -457,3 +457,62 @@ def test_cropped_highlight_matches_full_canvas_and_label_rename_preserves_caches
         comp.update_scene_labels(0, (swapped_ctrl, *scene.controls[1:]))
         assert (0, ctrl.group_id, opt.option_id, 48) not in comp._swatch_cache
         assert (0, ctrl.group_id, opt.option_id, True) not in comp._region_mask_cache
+
+
+def test_compositor_prefetch_scene_concurrent_and_cancellable(
+    outputs_root: Path,
+) -> None:
+    """prefetch_scene warms neighbor scenes safely across threads and honors stop_event."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    src_dir = outputs_root / "ds_prefetch_multiscene"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(777)
+    for sc in range(3):
+        w = 80 + sc * 16
+        h = 64 + sc * 12
+        base = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        Image.fromarray(base, mode="RGB").save(src_dir / f"scene_{sc:02d}_a.png")
+        alt = base.copy()
+        alt[8:24, 8:24] = (240, 40, 80)
+        Image.fromarray(alt, mode="RGB").save(src_dir / f"scene_{sc:02d}_b.png")
+
+    for codec, level in (("zstd-filtered", 3), ("jxl-lossless", 5)):
+        arc_path = outputs_root / f"comp_prefetch_{codec}.packng"
+        pack_inputs(
+            [src_dir],
+            arc_path,
+            PackConfig(codec=codec, compression_level=level, verify_after_pack=True),
+        )
+
+        with PackngArchive(arc_path) as arc:
+            comp = ArchiveCompositor(arc, composite_cache_mb=64)
+            assert comp.scene_count() == 3
+
+            # Cancelled stop_event aborts before populating cache
+            cancelled = threading.Event()
+            cancelled.set()
+            assert comp.prefetch_scene(1, stop_event=cancelled) is False
+            assert comp.is_scene_cached(1) is False
+
+            # Concurrent foreground render + background prefetch across all scenes
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_bg1 = pool.submit(comp.prefetch_scene, 1)
+                f_bg2 = pool.submit(comp.prefetch_scene, 2)
+                fg0 = comp.render_variant(0, 0)
+                assert f_bg1.result() is True
+                assert f_bg2.result() is True
+
+            assert fg0.rgba_pixels.shape[:2] == (
+                comp.get_scene(0).canvas.height,
+                comp.get_scene(0).canvas.width,
+            )
+            assert comp.is_scene_cached(1) is True
+            assert comp.is_scene_cached(2) is True
+
+            # Subsequent render_variant hits the pre-warmed composite cache directly
+            cached_arr = comp.render_variant(1, 0).rgba_pixels
+            assert cached_arr is comp.render_variant(1, 0).rgba_pixels

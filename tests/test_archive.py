@@ -393,3 +393,40 @@ def test_streaming_archive_writer_evicts_oldest_scene_past_five_scene_window(
         assert "manifest.json" in names
         for idx in range(7):
             assert zf.read(f"layers/S{idx:03d}_base.zstf") == f"payload_{idx}".encode("ascii")
+
+
+def test_pack_verify_compose_and_unpack_jxl_lossless_rgb_and_rgba(
+    combinatorial_dataset: Path,
+    alpha_edge_dataset: Path,
+    outputs_root: Path,
+) -> None:
+    """jxl-lossless packs, verifies, composites, and unpacks RGB and RGBA bit-exactly."""
+    from packng.viewer.compositor import ArchiveCompositor
+
+    for name, src_dir, expected_vars in (
+        ("jxl_combo_rgb", combinatorial_dataset, 12),
+        ("jxl_alpha_rgba", alpha_edge_dataset, 3),
+    ):
+        arc_path = outputs_root / f"{name}.packng"
+        stats = pack_inputs(
+            [src_dir],
+            arc_path,
+            PackConfig(codec="jxl-lossless", compression_level=5, verify_after_pack=True),
+        )
+        assert stats.variant_count == expected_vars
+
+        with PackngArchive(arc_path) as arc:
+            assert arc.verify_all() == expected_vars
+            scene = arc.manifest.scenes[0]
+            assert scene.base_layer.codec == "jxl-lossless"
+            assert scene.base_layer.path.endswith(".jxl")
+            assert all(lyr.codec == "jxl-lossless" for lyr in scene.layers)
+
+            comp = ArchiveCompositor(arc, composite_cache_mb=32)
+            for v_idx in range(expected_vars):
+                res = comp.render_variant(0, v_idx)
+                assert res.rgba_pixels.shape[:2] == (scene.canvas.height, scene.canvas.width)
+
+        unpack_dir = outputs_root / f"unpacked_{name}"
+        written = unpack_archive(arc_path, unpack_dir)
+        assert len(written) == expected_vars

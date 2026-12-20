@@ -192,6 +192,17 @@ def test_pack_folder_dialog_cli_parity_and_codec_switching(
         assert dlg._level_spin.maximum() == 9
         assert dlg._level_spin.value() == 6
 
+        # Switching to JPEG XL Lossless adjusts level range and default cleanly
+        dlg._codec_combo.setCurrentIndex(2)
+        assert dlg._level_spin.minimum() == 1
+        assert dlg._level_spin.maximum() == 9
+        assert dlg._level_spin.value() == 7
+        assert dlg.build_config().codec == "jxl-lossless"
+        assert dlg.build_config().compression_level == 7
+
+        # Switch back to PNG for custom config check
+        dlg._codec_combo.setCurrentIndex(1)
+
         # Disabling auto-split disables threshold spinboxes
         dlg._auto_split_chk.setChecked(False)
         assert dlg._diff_thr_spin.isEnabled() is False

@@ -451,3 +451,47 @@ def test_viewer_pixmap_lru_cropped_highlight_and_lazy_layers_tab(
         assert pix.height() <= scene.canvas.height
     finally:
         win.close()
+
+
+def test_viewer_background_prefetch_warms_next_scene_and_stops_cleanly(
+    outputs_root: Path,
+) -> None:
+    """Opening a multi-scene archive warms scene 1 in the background and shuts down cleanly."""
+    import time
+
+    import numpy as np
+    from PIL import Image
+
+    app = _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_prefetch_scenes"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(5150)
+    for sc in range(3):
+        arr = rng.integers(0, 256, size=(64 + sc * 8, 80 + sc * 8, 3), dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(src_dir / f"s{sc:02d}.png")
+
+    arc_path = outputs_root / "viewer_prefetch_multi.packng"
+    pack_inputs([src_dir], arc_path, PackConfig(compression_level=3))
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        assert win._compositor is not None
+        assert win._compositor.scene_count() == 3
+        # Trigger neighbor prefetch directly (avoiding timer flake under offscreen Qt)
+        win._trigger_neighbor_prefetch()
+        deadline = time.monotonic() + 5.0
+        while not win._compositor.is_scene_cached(1) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert win._compositor.is_scene_cached(1) is True
+
+        # Switching to scene 1 uses the pre-warmed composite and queues scene 2
+        win._switch_scene(1, reset_fit=False)
+        win._trigger_neighbor_prefetch()
+        deadline = time.monotonic() + 5.0
+        while not win._compositor.is_scene_cached(2) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert win._compositor.is_scene_cached(2) is True
+    finally:
+        win.close()

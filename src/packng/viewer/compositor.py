@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +15,10 @@ import numpy as np
 
 from packng.archive import PackngArchive
 from packng.codecs import (
+    JXL_LARGE_LAYER_AREA,
     CompactDecodedLayer,
     compact_pixels_to_rgba_layer,
+    decode_jxl_layer,
     decode_png_layer,
     decode_zstf_compact,
 )
@@ -27,6 +30,7 @@ from packng.models import (
     SceneSpec,
     TraitOption,
     find_dependent_group_ids,
+    infer_default_variant_index,
 )
 
 HighlightMode = Literal["border", "overlay", "both"]
@@ -97,6 +101,7 @@ class ArchiveCompositor:
         """
         self.archive = archive
         self._manifest = archive.manifest
+        self._cache_lock = threading.Lock()
         self._cache_budget_bytes = max(16, cache_budget_mb) * 1024 * 1024
         self._cache_bytes = 0
         self._layer_cache: OrderedDict[str, CompactDecodedLayer] = OrderedDict()
@@ -163,19 +168,24 @@ class ArchiveCompositor:
         self, layer: LayerSpec, canvas_w: int, canvas_h: int
     ) -> CompactDecodedLayer:
         key = layer.layer_id
-        cached = self._layer_cache.get(key)
-        if cached is not None:
-            self._layer_cache.move_to_end(key)
-            return cached
+        with self._cache_lock:
+            cached = self._layer_cache.get(key)
+            if cached is not None:
+                self._layer_cache.move_to_end(key)
+                return cached
 
         payload, mask_bytes = self.archive.read_layer_payloads(layer)
         entry = _decode_payload_to_compact(
-            layer, payload, mask_bytes, (canvas_w, canvas_h)
+            layer, payload, mask_bytes, (canvas_w, canvas_h), jxl_threads=0
         )
-        self._store_layer_entry(key, entry)
+        with self._cache_lock:
+            self._store_layer_entry_locked(key, entry)
         return entry
 
-    def _store_layer_entry(self, key: str, entry: CompactDecodedLayer) -> None:
+    def _store_layer_entry_locked(self, key: str, entry: CompactDecodedLayer) -> None:
+        existing = self._layer_cache.pop(key, None)
+        if existing is not None:
+            self._cache_bytes -= existing.nbytes
         item_bytes = entry.nbytes
         while (
             self._layer_cache
@@ -187,64 +197,193 @@ class ArchiveCompositor:
         self._cache_bytes += item_bytes
 
     def _prefetch_layers(
-        self, scene: SceneSpec, layers: list[LayerSpec]
+        self,
+        scene: SceneSpec,
+        layers: list[LayerSpec],
+        stop_event: threading.Event | None = None,
     ) -> dict[str, CompactDecodedLayer]:
-        """Decode any uncached layers in parallel while keeping ZIP reads single-threaded."""
+        """Decode uncached layers using two-tier JXL multithreading safely across threads."""
         canvas_dims = (scene.canvas.width, scene.canvas.height)
         result: dict[str, CompactDecodedLayer] = {}
         missing: list[LayerSpec] = []
         seen_missing: set[str] = set()
 
-        for layer in layers:
-            lid = layer.layer_id
-            cached = self._layer_cache.get(lid)
-            if cached is not None:
-                self._layer_cache.move_to_end(lid)
-                result[lid] = cached
-            elif lid not in seen_missing:
-                seen_missing.add(lid)
-                missing.append(layer)
+        with self._cache_lock:
+            for layer in layers:
+                lid = layer.layer_id
+                cached = self._layer_cache.get(lid)
+                if cached is not None:
+                    self._layer_cache.move_to_end(lid)
+                    result[lid] = cached
+                elif lid not in seen_missing:
+                    seen_missing.add(lid)
+                    missing.append(layer)
 
         if not missing:
             return result
+        if stop_event is not None and stop_event.is_set():
+            return result
 
-        # Read all compressed ZIP payloads sequentially on calling thread (ZipFile is not thread-safe)
         jobs = [(lyr, *self.archive.read_layer_payloads(lyr)) for lyr in missing]
 
-        if len(jobs) == 1:
-            lyr, payload, mask_bytes = jobs[0]
-            decoded_list = [
+        mt_jxl_jobs = [
+            job
+            for job in jobs
+            if job[0].codec == "jxl-lossless"
+            and (job[0].bbox.area >= JXL_LARGE_LAYER_AREA or len(jobs) <= 2)
+        ]
+        pool_jobs = [
+            job
+            for job in jobs
+            if not (
+                job[0].codec == "jxl-lossless"
+                and (job[0].bbox.area >= JXL_LARGE_LAYER_AREA or len(jobs) <= 2)
+            )
+        ]
+
+        decoded_list: list[tuple[str, CompactDecodedLayer]] = []
+        for lyr, payload, mask_bytes in mt_jxl_jobs:
+            if stop_event is not None and stop_event.is_set():
+                return result
+            decoded_list.append(
                 (
                     lyr.layer_id,
-                    _decode_payload_to_compact(lyr, payload, mask_bytes, canvas_dims),
+                    _decode_payload_to_compact(
+                        lyr, payload, mask_bytes, canvas_dims, jxl_threads=0
+                    ),
                 )
-            ]
-        else:
-            workers = min(8, os.cpu_count() or 1, len(jobs))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                decoded_entries = list(
-                    pool.map(
-                        lambda item: _decode_payload_to_compact(
-                            item[0], item[1], item[2], canvas_dims
+            )
+
+        if pool_jobs:
+            if stop_event is not None and stop_event.is_set():
+                return result
+            if len(pool_jobs) == 1:
+                lyr, payload, mask_bytes = pool_jobs[0]
+                decoded_list.append(
+                    (
+                        lyr.layer_id,
+                        _decode_payload_to_compact(
+                            lyr, payload, mask_bytes, canvas_dims, jxl_threads=0
                         ),
-                        jobs,
                     )
                 )
-            decoded_list = [
-                (jobs[i][0].layer_id, decoded_entries[i]) for i in range(len(jobs))
-            ]
+            else:
+                workers = min(8, os.cpu_count() or 1, len(pool_jobs))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    decoded_entries = list(
+                        pool.map(
+                            lambda item: _decode_payload_to_compact(
+                                item[0],
+                                item[1],
+                                item[2],
+                                canvas_dims,
+                                jxl_threads=1,
+                            ),
+                            pool_jobs,
+                        )
+                    )
+                for idx, entry in enumerate(decoded_entries):
+                    decoded_list.append((pool_jobs[idx][0].layer_id, entry))
 
-        for lid, entry in decoded_list:
-            self._store_layer_entry(lid, entry)
-            result[lid] = entry
+        with self._cache_lock:
+            for lid, entry in decoded_list:
+                self._store_layer_entry_locked(lid, entry)
+                result[lid] = entry
 
-        # Touch already-cached layers again so base/early layers stay MRU
-        for layer in layers:
-            lid = layer.layer_id
-            if lid in self._layer_cache:
-                self._layer_cache.move_to_end(lid)
+            # Touch requested layers again so base/early layers stay MRU
+            for layer in layers:
+                lid = layer.layer_id
+                if lid in self._layer_cache:
+                    self._layer_cache.move_to_end(lid)
 
         return result
+
+    def _store_composite_locked(
+        self, comp_key: tuple[int, tuple[str, ...]], canvas: np.ndarray
+    ) -> None:
+        existing = self._composite_cache.pop(comp_key, None)
+        if existing is not None:
+            self._composite_bytes -= existing[1]
+        item_bytes = int(canvas.nbytes)
+        while (
+            self._composite_cache
+            and self._composite_bytes + item_bytes > self._composite_budget_bytes
+        ):
+            _, (_, evicted_bytes) = self._composite_cache.popitem(last=False)
+            self._composite_bytes -= evicted_bytes
+        self._composite_cache[comp_key] = (canvas, item_bytes)
+        self._composite_bytes += item_bytes
+
+    def is_scene_cached(self, scene_idx: int) -> bool:
+        """Return True if the default variant composite for scene_idx is in LRU cache."""
+        if not (0 <= scene_idx < len(self._manifest.scenes)):
+            return False
+        scene = self._manifest.scenes[scene_idx]
+        default_v = infer_default_variant_index(scene.controls, len(scene.variants))
+        v_idx = default_v if default_v is not None else 0
+        layer_map = self._layer_map_cache[scene_idx]
+        ordered = sorted(
+            (layer_map[lid] for lid in scene.variants[v_idx].layer_ids),
+            key=lambda item: item.z_order,
+        )
+        comp_key = (scene_idx, tuple(lyr.layer_id for lyr in ordered))
+        with self._cache_lock:
+            return comp_key in self._composite_cache
+
+    def prefetch_scene(
+        self, scene_idx: int, stop_event: threading.Event | None = None
+    ) -> bool:
+        """Pre-decode and composite a scene's default variant into LRU cache.
+
+        Safe to call from a background worker thread; aborts cleanly when
+        ``stop_event`` is set without mutating UI state.
+
+        Args:
+            scene_idx: Target root scene index to warm.
+            stop_event: Optional threading.Event for cooperative cancellation.
+
+        Returns:
+            True if the scene composite is cached upon return, False if cancelled
+            or out of bounds.
+        """
+        if not (0 <= scene_idx < len(self._manifest.scenes)):
+            return False
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+        scene = self._manifest.scenes[scene_idx]
+        default_v = infer_default_variant_index(scene.controls, len(scene.variants))
+        v_idx = default_v if default_v is not None else 0
+        layer_map = self._layer_map_cache[scene_idx]
+        ordered = sorted(
+            (layer_map[lid] for lid in scene.variants[v_idx].layer_ids),
+            key=lambda item: item.z_order,
+        )
+        comp_key = (scene_idx, tuple(lyr.layer_id for lyr in ordered))
+
+        with self._cache_lock:
+            if comp_key in self._composite_cache:
+                return True
+
+        entries = self._prefetch_layers(
+            scene, [scene.base_layer, *ordered], stop_event=stop_event
+        )
+        if stop_event is not None and stop_event.is_set():
+            return False
+        base_entry = entries.get(scene.base_layer.layer_id)
+        if base_entry is None or base_entry.rgba_pixels is None:
+            return False
+        if any(lyr.layer_id not in entries for lyr in ordered):
+            return False
+
+        canvas = base_entry.rgba_pixels.copy()
+        _blit_layers_onto_canvas(canvas, ordered, entries)
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+        with self._cache_lock:
+            self._store_composite_locked(comp_key, canvas)
+        return True
 
     def render_layers(
         self, scene_idx: int, layer_ids: tuple[str, ...]
@@ -269,10 +408,11 @@ class ArchiveCompositor:
             (layer_map[lid] for lid in layer_ids), key=lambda item: item.z_order
         )
         comp_key = (scene_idx, tuple(lyr.layer_id for lyr in ordered))
-        cached_rgba = self._composite_cache.get(comp_key)
-        if cached_rgba is not None:
-            self._composite_cache.move_to_end(comp_key)
-            return cached_rgba[0]
+        with self._cache_lock:
+            cached_rgba = self._composite_cache.get(comp_key)
+            if cached_rgba is not None:
+                self._composite_cache.move_to_end(comp_key)
+                return cached_rgba[0]
 
         entries = self._prefetch_layers(scene, [scene.base_layer, *ordered])
         base_entry = entries[scene.base_layer.layer_id]
@@ -282,15 +422,8 @@ class ArchiveCompositor:
         canvas = base_entry.rgba_pixels.copy()
         _blit_layers_onto_canvas(canvas, ordered, entries)
 
-        item_bytes = int(canvas.nbytes)
-        while (
-            self._composite_cache
-            and self._composite_bytes + item_bytes > self._composite_budget_bytes
-        ):
-            _, (_, evicted_bytes) = self._composite_cache.popitem(last=False)
-            self._composite_bytes -= evicted_bytes
-        self._composite_cache[comp_key] = (canvas, item_bytes)
-        self._composite_bytes += item_bytes
+        with self._cache_lock:
+            self._store_composite_locked(comp_key, canvas)
         return canvas
 
     def render_variant(self, scene_idx: int, variant_idx: int) -> CompositeResult:
@@ -408,7 +541,8 @@ class ArchiveCompositor:
                         key=lambda item: item.z_order,
                     )
                     comp_key = (scene_idx, tuple(lyr.layer_id for lyr in ordered))
-                    cached = self._composite_cache.get(comp_key)
+                    with self._cache_lock:
+                        cached = self._composite_cache.get(comp_key)
                     if cached is not None:
                         rep_rgba = cached[0]
                     elif base_rgba is not None:
@@ -1246,6 +1380,7 @@ def _decode_payload_to_compact(
     payload: bytes,
     mask_bytes: bytes | None,
     canvas_dims: tuple[int, int],
+    jxl_threads: int = 1,
 ) -> CompactDecodedLayer:
     canvas_w, canvas_h = canvas_dims
     if layer.codec == "zstd-filtered":
@@ -1254,6 +1389,13 @@ def _decode_payload_to_compact(
         )
     elif layer.codec == "png":
         pixels, mask = decode_png_layer(payload, mask_bytes, layer.mode)
+        entry = compact_pixels_to_rgba_layer(
+            pixels, mask, layer.bbox.x, layer.bbox.y, canvas_dims
+        )
+    elif layer.codec == "jxl-lossless":
+        pixels, mask = decode_jxl_layer(
+            payload, mask_bytes, layer.mode, numthreads=jxl_threads
+        )
         entry = compact_pixels_to_rgba_layer(
             pixels, mask, layer.bbox.x, layer.bbox.y, canvas_dims
         )
