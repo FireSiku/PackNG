@@ -8,10 +8,11 @@ import os
 import re
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import cv2
 import networkx as nx
@@ -85,6 +86,39 @@ _MAX_OCCLUSION_EVIDENCE_KEYS: int = 50_000
 _OCCLUSION_NOISE_MIN_COUNT: int = 4
 _MIN_SINGLETON_OCCLUSION_PX: int = 16
 _MAX_SING_OCCLUSION_RATIO: float = 1.25
+_ItemT = TypeVar("_ItemT")
+_ResT = TypeVar("_ResT")
+
+
+def _iter_parallel_bounded(
+    items: Sequence[_ItemT],
+    worker_fn: Callable[[_ItemT], _ResT],
+    max_workers: int,
+) -> Iterator[_ResT]:
+    """Run worker_fn over items with at most max_workers futures in flight."""
+    if not items:
+        return
+    if max_workers <= 1 or len(items) == 1:
+        for item in items:
+            yield worker_fn(item)
+        return
+    in_flight_cap = min(max_workers, len(items))
+    pending = iter(items)
+    in_flight: set[Future[_ResT]] = set()
+    with ThreadPoolExecutor(max_workers=in_flight_cap) as pool:
+        for _ in range(in_flight_cap):
+            in_flight.add(pool.submit(worker_fn, next(pending)))
+        while in_flight:
+            done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done:
+                result = fut.result()
+                try:
+                    next_item = next(pending)
+                except StopIteration:
+                    pass
+                else:
+                    in_flight.add(pool.submit(worker_fn, next_item))
+                yield result
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,27 +373,21 @@ def curate_and_partition_scenes(
 
     singleton_keys = [rk for rk in res_order if len(res_groups[rk]) == 1]
     if singleton_keys:
-        if len(singleton_keys) == 1:
-            rk = singleton_keys[0]
-            scanned_buckets[rk] = _scan_singleton_bucket(res_groups[rk][0])
+        s_workers = _resolve_io_workers(config.max_workers, len(singleton_keys))
+
+        def _scan_singleton_key(
+            rk: tuple[int, int],
+        ) -> tuple[tuple[int, int], _ScannedResBucket]:
+            return rk, _scan_singleton_bucket(res_groups[rk][0])
+
+        for rk, bucket in _iter_parallel_bounded(
+            singleton_keys, _scan_singleton_key, s_workers
+        ):
+            scanned_buckets[rk] = bucket
             scanned_imgs += 1
-            _emit_scan(scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})...")
-        else:
-            s_workers = _resolve_io_workers(config.max_workers, len(singleton_keys))
-            with ThreadPoolExecutor(max_workers=s_workers) as pool:
-                for start in range(0, len(singleton_keys), s_workers * 2):
-                    if monitor is not None:
-                        monitor.check_cancelled()
-                    batch_keys = singleton_keys[start : start + s_workers * 2]
-                    batch_entries = [res_groups[rk][0] for rk in batch_keys]
-                    for rk, bucket in zip(
-                        batch_keys, pool.map(_scan_singleton_bucket, batch_entries)
-                    ):
-                        scanned_buckets[rk] = bucket
-                        scanned_imgs += 1
-                    _emit_scan(
-                        scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})..."
-                    )
+            _emit_scan(
+                scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})..."
+            )
 
     def _on_bucket_scan_batch(delta: int) -> None:
         nonlocal scanned_imgs
@@ -882,18 +910,17 @@ def scan_scene(
             opaque = _is_opaque(loaded.pixels)
             return idx, _to_scanned_info(idx, loaded), diff, opaque
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(1, len(entries), workers):
-                end = min(len(entries), start + workers)
-                futures = [pool.submit(_scan_one, idx) for idx in range(start, end)]
-                for fut in futures:
-                    idx, info, diff, opaque = fut.result()
-                    if not opaque:
-                        all_opaque = False
-                    ever_changed |= diff
-                    variants_info[idx] = info
-                if on_progress is not None:
-                    on_progress(end / len(entries))
+        done_count = 1
+        for idx, info, diff, opaque in _iter_parallel_bounded(
+            range(1, len(entries)), _scan_one, workers
+        ):
+            if not opaque:
+                all_opaque = False
+            ever_changed |= diff
+            variants_info[idx] = info
+            done_count += 1
+            if on_progress is not None:
+                on_progress(done_count / len(entries))
 
     storage_channels = 3 if all_opaque else 4
     ref_canvas = (
@@ -990,15 +1017,14 @@ def build_active_matrix(
             return idx, _pack_pixels_at_coords(pixels, ys, xs, channels)
 
         workers = _resolve_io_workers(max_workers, num_variants)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(0, num_variants, workers):
-                end = min(num_variants, start + workers)
-                futures = [pool.submit(_extract_row, i) for i in range(start, end)]
-                for fut in futures:
-                    row_idx, packed_row = fut.result()
-                    matrix[row_idx] = packed_row
-                if on_progress is not None:
-                    on_progress(end / max(1, num_variants))
+        done_rows = 0
+        for row_idx, packed_row in _iter_parallel_bounded(
+            range(num_variants), _extract_row, workers
+        ):
+            matrix[row_idx] = packed_row
+            done_rows += 1
+            if on_progress is not None:
+                on_progress(done_rows / max(1, num_variants))
     except BaseException:
         if isinstance(matrix, np.memmap):
             mm_handle = getattr(matrix, "_mmap", None)
@@ -2966,20 +2992,17 @@ def _cluster_and_scan_bucket(
         opaque = _is_opaque(loaded.pixels)
         return idx, fp, _to_scanned_info(idx, loaded), diff, opaque
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for start in range(1, count, workers):
-            end = min(count, start + workers)
-            futures = [pool.submit(_load_fp_and_diff, idx) for idx in range(start, end)]
-            for fut in futures:
-                idx, fp, info, diff, opaque = fut.result()
-                fps[idx] = fp
-                infos[idx] = info
-                opaques[idx] = opaque
-                if not opaque:
-                    all_opaque = False
-                ever_changed |= diff
-            if on_scan_batch is not None:
-                on_scan_batch(end - start)
+    for idx, fp, info, diff, opaque in _iter_parallel_bounded(
+        range(1, count), _load_fp_and_diff, workers
+    ):
+        fps[idx] = fp
+        infos[idx] = info
+        opaques[idx] = opaque
+        if not opaque:
+            all_opaque = False
+        ever_changed |= diff
+        if on_scan_batch is not None:
+            on_scan_batch(1)
 
     final_fps = [fp for fp in fps if fp is not None]
     final_infos = [info for info in infos if info is not None]
@@ -3048,12 +3071,8 @@ def _scan_scene_with_pre_infos(
             px = _bgr_to_rgb_if_needed(raw_px, is_bgr)
             return _pixels_differ_mask(px, ref_pixels)
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(1, len(entries), workers):
-                end = min(len(entries), start + workers)
-                futures = [pool.submit(_diff_one, idx) for idx in range(start, end)]
-                for fut in futures:
-                    ever_changed |= fut.result()
+        for diff in _iter_parallel_bounded(range(1, len(entries)), _diff_one, workers):
+            ever_changed |= diff
 
     ref_canvas = (
         np.ascontiguousarray(ref_pixels[:, :, :3])
@@ -3538,17 +3557,14 @@ def _scan_resolution_bucket(
             )
             return idx, rec, diff
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(1, count, workers):
-                end = min(count, start + workers)
-                futures = [pool.submit(_scan_one, idx) for idx in range(start, end)]
-                for fut in futures:
-                    idx, rec, diff = fut.result()
-                    records[idx] = rec
-                    if ever_changed is not None and diff is not None:
-                        ever_changed |= diff
-                if on_batch is not None:
-                    on_batch(end - start)
+        for idx, rec, diff in _iter_parallel_bounded(
+            range(1, count), _scan_one, workers
+        ):
+            records[idx] = rec
+            if ever_changed is not None and diff is not None:
+                ever_changed |= diff
+            if on_batch is not None:
+                on_batch(1)
 
     final_records = [r for r in records if r is not None]
     return _ScannedResBucket(
