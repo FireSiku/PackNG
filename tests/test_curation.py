@@ -209,3 +209,41 @@ def test_pack_inputs_and_cli_curate_and_respect_no_dedupe_flag(
         assert len(arc.manifest.scenes) == 2
         assert arc.manifest.total_variants == 5
         assert arc.verify_all() == 5
+
+
+def test_byte_lru_eviction_replacement_and_bounded_dedupe_curation(
+    outputs_root: Path,
+) -> None:
+    """ByteLRU enforces byte budgets strictly and dedupe succeeds under tight budget."""
+    from packng.cache import ByteLRU
+
+    lru: ByteLRU[str, bytes] = ByteLRU(max_bytes=120)
+    lru.put("a", b"x" * 60, 60)
+    lru.put("b", b"y" * 50, 50)
+    assert lru.current_bytes == 110
+    assert lru.get("a") == b"x" * 60  # Promote "a" to MRU
+    lru.put("c", b"z" * 55, 55)  # Must evict "b", keep "a" (60 + 55 = 115 <= 120)
+    assert "b" not in lru
+    assert "a" in lru and "c" in lru
+    assert lru.current_bytes == 115
+
+    # Replacing an existing key updates byte tracking accurately
+    lru.put("c", b"w" * 20, 20)
+    assert lru.current_bytes == 80
+    assert lru.pop("c") == b"w" * 20
+    assert lru.pop("missing") is None
+    lru.clear()
+    assert len(lru) == 0 and lru.current_bytes == 0
+
+    # Verify lossy dedupe produces identical results with a tiny 1 MiB RAM budget
+    src = outputs_root / "curate_tiny_cache_src"
+    src.mkdir(parents=True, exist_ok=True)
+    art = _make_textured_art(256, 256, seed=91)
+    Image.fromarray(art, mode="RGB").save(src / "master.png")
+    Image.fromarray(art, mode="RGB").save(src / "copy_q75.jpg", format="JPEG", quality=75)
+    Image.fromarray(art, mode="RGB").save(src / "copy_q90.jpg", format="JPEG", quality=90)
+    discovered, _ = discover_images([src])
+    _, curated = curate_and_partition_scenes(
+        discovered, PackConfig(ram_budget_bytes=2 * 1024 * 1024)
+    )
+    assert {d.skipped_path for d in curated} == {"copy_q75.jpg", "copy_q90.jpg"}

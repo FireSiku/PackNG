@@ -18,6 +18,7 @@ import networkx as nx
 import numpy as np
 from PIL import Image
 
+from packng.cache import ByteLRU
 from packng.io_image import (
     DiscoveredImage,
     LoadedImage,
@@ -329,6 +330,9 @@ def curate_and_partition_scenes(
     scan_ram_cap = min(
         1024 * 1024 * 1024, max(64 * 1024 * 1024, config.ram_budget_bytes // 2)
     )
+    dedupe_cache_bytes = min(
+        256 * 1024 * 1024, max(32 * 1024 * 1024, config.ram_budget_bytes // 4)
+    )
     retained_scan_bytes = 0
 
     _emit_scan(0, f"Scanning images (0/{total_imgs})...")
@@ -392,7 +396,9 @@ def curate_and_partition_scenes(
                     scanned_imgs,
                     f"Checking duplicates ({res_key[0]}x{res_key[1]}, {len(bucket.records)} images)...",
                 )
-            _curate_lossy_reencodes_in_bucket(bucket, curated)
+            _curate_lossy_reencodes_in_bucket(
+                bucket, curated, max_cache_bytes=dedupe_cache_bytes
+            )
         scanned_buckets[res_key] = bucket
 
     if config.dedupe_lower_res and len(res_order) > 1:
@@ -415,6 +421,7 @@ def curate_and_partition_scenes(
             scanned_buckets,
             curated,
             on_progress=_on_lower_res_bucket if monitor is not None else None,
+            max_cache_bytes=dedupe_cache_bytes,
         )
 
     curated.sort(key=lambda rec: natural_sort_key(rec.skipped_path))
@@ -3654,7 +3661,9 @@ def _curate_exact_duplicates_in_bucket(
 
 
 def _curate_lossy_reencodes_in_bucket(
-    bucket: _ScannedResBucket, curated: list[CuratedDuplicate]
+    bucket: _ScannedResBucket,
+    curated: list[CuratedDuplicate],
+    max_cache_bytes: int = 256 * 1024 * 1024,
 ) -> None:
     if min(bucket.width, bucket.height) < _DEDUPE_MIN_LOSSY_DIM:
         return
@@ -3675,14 +3684,14 @@ def _curate_lossy_reencodes_in_bucket(
     if not lossy_idxs:
         return
 
-    pixel_cache: dict[tuple[int, bool], np.ndarray] = {}
+    pixel_cache: ByteLRU[tuple[int, bool], np.ndarray] = ByteLRU(max_cache_bytes)
 
     def _get_px(idx: int, want_rgba: bool) -> np.ndarray:
         key = (idx, want_rgba)
         arr = pixel_cache.get(key)
         if arr is None:
             arr = _load_rgb_or_rgba(records[idx], want_rgba=want_rgba)
-            pixel_cache[key] = arr
+            pixel_cache.put(key, arr, int(arr.nbytes))
         return arr
 
     # Phase 1: Match each lossy copy directly against lossless masters so two distinct
@@ -3786,6 +3795,7 @@ def _curate_lower_res_buckets(
     scanned_buckets: dict[tuple[int, int], _ScannedResBucket],
     curated: list[CuratedDuplicate],
     on_progress: Callable[[int, int], None] | None = None,
+    max_cache_bytes: int = 256 * 1024 * 1024,
 ) -> None:
     ordered_keys = sorted(
         scanned_buckets.keys(), key=lambda wh: (wh[0] * wh[1], wh[0]), reverse=True
@@ -3819,7 +3829,9 @@ def _curate_lower_res_buckets(
                 on_progress(b_idx, total_keys)
             continue
 
-        downscaled_cache: dict[tuple[Path, bool], np.ndarray] = {}
+        downscaled_cache: ByteLRU[tuple[Path, bool], np.ndarray] = ByteLRU(
+            max_cache_bytes
+        )
         survivors: list[_CuratedScanRecord] = []
 
         hi_records = [hi_rec for hb in eligible_hi for hi_rec in hb.records]
@@ -3862,7 +3874,7 @@ def _curate_lower_res_buckets(
                     hi_down = cv2.resize(
                         hi_full, (lo_w, lo_h), interpolation=cv2.INTER_AREA
                     )
-                    downscaled_cache[cache_key] = hi_down
+                    downscaled_cache.put(cache_key, hi_down, int(hi_down.nbytes))
 
                 if _verify_near_duplicate_pixels(lo_px, hi_down):
                     matched_hi = hi_rec
