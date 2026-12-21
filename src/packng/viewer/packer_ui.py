@@ -43,15 +43,12 @@ from packng.models import (
     PackProgress,
     PackStats,
     ProgressMonitor,
-    apply_default_variant_to_controls,
-    infer_default_variant_index,
     reorder_control_options,
 )
 from packng.viewer.compositor import ArchiveCompositor
 
 _REVIEW_PREVIEW_SIZE: int = 160
 _REVIEW_ZOOM_SIZE: int = 480
-_INITIAL_VARIANT_CAP: int = 24
 
 
 def _rgba_to_pixmap(rgba: np.ndarray) -> QPixmap:
@@ -617,13 +614,10 @@ class _ClickableThumbLabel(QLabel):
 
 
 class ControlReviewDialog(QDialog):
-    """Wizard dialog for anchoring scene defaults, renaming, and reordering controls.
+    """Wizard dialog for renaming and reordering scene control groups.
 
-    Step 0 per scene lets the user pick a Default / Starting variant in one click
-    (anchoring slot 0 in every radio group and orienting toggles OFF with zero
-    pixel re-encoding). Subsequent steps display one interactive group at a time
-    with large 160px previews, Tab-friendly inline rename boxes, and option
-    reordering controls.
+    Displays one interactive control group at a time with large 160px previews,
+    Tab-friendly inline rename boxes, and option/group reordering controls.
     """
 
     def __init__(
@@ -647,15 +641,11 @@ class ControlReviewDialog(QDialog):
         self._scene_idx: int = max(
             0, min(initial_scene_idx, compositor.scene_count() - 1)
         )
-        # step_idx == 0 is "Pick Default Variant"; 1..K are essential groups 0..K-1.
+        # step_idx indexes essential groups 0..K-1 of the active scene.
         self._step_idx: int = 0
-        self._selected_default_variant: int | None = None
-        self._variant_filter_text: str = ""
-        self._show_all_variants: bool = False
         self._modified: bool = False
         self._group_name_edit: QLineEdit | None = None
         self._option_edits: list[QLineEdit] = []
-        self._variant_grid_host: QWidget | None = None
         self._syncing: bool = False
 
         layout = QVBoxLayout(self)
@@ -726,7 +716,7 @@ class ControlReviewDialog(QDialog):
 
     @property
     def current_step_index(self) -> int:
-        """Return active step index (0 = Default Variant, 1..K = Essential Groups)."""
+        """Return active essential group index inside the current scene."""
         return self._step_idx
 
     def _populate_scene_combo(self) -> None:
@@ -744,14 +734,7 @@ class ControlReviewDialog(QDialog):
     def _load_scene(self, scene_idx: int) -> None:
         self._scene_idx = scene_idx
         self._step_idx = 0
-        self._variant_filter_text = ""
-        self._show_all_variants = False
         scene = self._compositor.get_scene(scene_idx)
-        self._selected_default_variant = infer_default_variant_index(
-            scene.controls, len(scene.variants)
-        )
-        if self._selected_default_variant is None and scene.variants:
-            self._selected_default_variant = 0
         self._syncing = True
         self._scene_combo.setCurrentIndex(scene_idx)
         self._scene_label_edit.setText(scene.label)
@@ -781,7 +764,6 @@ class ControlReviewDialog(QDialog):
     def _clear_body(self) -> None:
         self._group_name_edit = None
         self._option_edits = []
-        self._variant_grid_host = None
         while self._body_layout.count():
             item = self._body_layout.takeAt(0)
             widget = item.widget()
@@ -806,156 +788,42 @@ class ControlReviewDialog(QDialog):
     def _render_current_step(self) -> None:
         self._clear_body()
         essential, _ = self._compositor.ordered_controls(self._scene_idx)
-        total_steps = 1 + len(essential)
-        self._step_idx = max(0, min(self._step_idx, total_steps - 1))
+        has_next_scene = self._scene_idx + 1 < self._compositor.scene_count()
 
-        if self._step_idx == 0:
-            self._render_default_variant_step(len(essential))
-        else:
-            group = essential[self._step_idx - 1]
-            self._render_group_step(group, self._step_idx - 1, len(essential))
+        if not essential:
+            scene = self._compositor.get_scene(self._scene_idx)
+            self._step_idx = 0
+            self._step_header_label.setText(f"{scene.label}: No Control Groups")
+            self._step_hint_label.setText(
+                "This scene has no inferred toggle or radio groups. You can still "
+                "rename the scene above or switch to another scene."
+            )
+            self._body_layout.addStretch(1)
+            self._back_btn.setEnabled(False)
+            self._next_btn.setText(
+                "Next Scene >" if has_next_scene else "Finish && Save"
+            )
+            return
+
+        self._step_idx = max(0, min(self._step_idx, len(essential) - 1))
+        group = essential[self._step_idx]
+        self._render_group_step(group, self._step_idx, len(essential))
 
         self._back_btn.setEnabled(self._step_idx > 0)
-        is_last_step = self._step_idx >= total_steps - 1
-        has_next_scene = self._scene_idx + 1 < self._compositor.scene_count()
-        if self._step_idx == 0 and len(essential) > 0:
-            self._next_btn.setText("Apply Default && Review Groups >")
-        elif is_last_step and has_next_scene:
+        is_last_step = self._step_idx >= len(essential) - 1
+        if is_last_step and has_next_scene:
             self._next_btn.setText("Next Scene >")
         elif is_last_step:
             self._next_btn.setText("Finish && Save")
         else:
             self._next_btn.setText("Next Group >")
 
-    def _render_default_variant_step(self, num_groups: int) -> None:
-        scene = self._compositor.get_scene(self._scene_idx)
-        total_steps = 1 + num_groups
-        self._step_header_label.setText(
-            f"Step 1 of {total_steps}: Choose Default / Starting Variant"
-        )
-        if num_groups == 0:
-            self._step_hint_label.setText(
-                "This scene has no inferred toggle or radio groups. You can still "
-                "rename the scene above or switch to another scene."
-            )
-            self._body_layout.addStretch(1)
-            return
-
-        self._step_hint_label.setText(
-            "Click the image that should act as the plain/default starting state. "
-            "Applying it anchors slot 1 (Default) across all radio groups and sets "
-            "every 2-state toggle to OFF with zero re-encoding."
-        )
-
-        # Filter bar stays mounted while only the variant card grid updates
-        filter_row = QHBoxLayout()
-        filter_edit = QLineEdit(self._body_container)
-        filter_edit.setPlaceholderText("Filter variants by filename...")
-        filter_edit.setText(self._variant_filter_text)
-        filter_edit.textEdited.connect(self._on_variant_filter_edited)
-        filter_row.addWidget(filter_edit, stretch=1)
-        self._body_layout.addLayout(filter_row)
-
-        self._variant_grid_host = QWidget(self._body_container)
-        self._variant_grid_layout = QVBoxLayout(self._variant_grid_host)
-        self._variant_grid_layout.setContentsMargins(0, 0, 0, 0)
-        self._body_layout.addWidget(self._variant_grid_host)
-        self._body_layout.addStretch(1)
-        self._populate_variant_cards()
-
-    def _populate_variant_cards(self) -> None:
-        if self._variant_grid_host is None:
-            return
-        self._clear_layout(self._variant_grid_layout)
-        scene = self._compositor.get_scene(self._scene_idx)
-        needle = self._variant_filter_text.lower()
-        matching_idxs = [
-            idx
-            for idx, v in enumerate(scene.variants)
-            if not needle or needle in v.relative_path.lower()
-        ]
-        visible_idxs = matching_idxs
-        hidden_count = 0
-        if not self._show_all_variants and len(matching_idxs) > _INITIAL_VARIANT_CAP:
-            visible_idxs = list(matching_idxs[:_INITIAL_VARIANT_CAP])
-            if (
-                self._selected_default_variant is not None
-                and self._selected_default_variant in matching_idxs
-                and self._selected_default_variant not in visible_idxs
-            ):
-                visible_idxs[-1] = self._selected_default_variant
-            hidden_count = len(matching_idxs) - len(visible_idxs)
-
-        grid = QGridLayout()
-        grid.setSpacing(10)
-        cols = 4
-        for pos, v_idx in enumerate(visible_idxs):
-            variant = scene.variants[v_idx]
-            is_selected = v_idx == self._selected_default_variant
-            card = self._build_variant_card(v_idx, variant.relative_path, is_selected)
-            grid.addWidget(card, pos // cols, pos % cols)
-        self._variant_grid_layout.addLayout(grid)
-
-        if hidden_count > 0:
-            load_all_btn = QPushButton(
-                f"Show All {len(matching_idxs)} Variants (+{hidden_count} more)",
-                self._variant_grid_host,
-            )
-            load_all_btn.clicked.connect(self._on_show_all_variants)
-            self._variant_grid_layout.addWidget(
-                load_all_btn, alignment=Qt.AlignmentFlag.AlignCenter
-            )
-
-    def _build_variant_card(
-        self, variant_idx: int, relative_path: str, is_selected: bool
-    ) -> QFrame:
-        card = QFrame(self._body_container)
-        border = "2px solid #4da3ff" if is_selected else "1px solid #3a3d45"
-        bg = "#1d3a5c" if is_selected else "#26282e"
-        card.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: {border}; border-radius: 6px; }}"
-        )
-        vbox = QVBoxLayout(card)
-        vbox.setContentsMargins(8, 8, 8, 8)
-        vbox.setSpacing(6)
-
-        thumb_arr = self._compositor.generate_variant_thumbnail(
-            self._scene_idx, variant_idx, max_size=_REVIEW_PREVIEW_SIZE
-        )
-        thumb_lbl = _ClickableThumbLabel(card)
-        thumb_lbl.setFixedSize(_REVIEW_PREVIEW_SIZE, _REVIEW_PREVIEW_SIZE)
-        thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        thumb_lbl.setStyleSheet("border: none; background-color: #181a1f;")
-        thumb_lbl.setPixmap(_rgba_to_pixmap(thumb_arr))
-        thumb_lbl.clicked.connect(
-            lambda idx=variant_idx: self._on_select_default_variant(idx)
-        )
-        vbox.addWidget(thumb_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        name_lbl = QLabel(Path(relative_path).name, card)
-        name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        name_lbl.setWordWrap(True)
-        name_lbl.setToolTip(relative_path)
-        name_lbl.setStyleSheet("border: none; background: transparent;")
-        vbox.addWidget(name_lbl)
-
-        pick_btn = QPushButton(
-            "Selected Default" if is_selected else "Set as Default", card
-        )
-        pick_btn.setEnabled(not is_selected)
-        pick_btn.clicked.connect(
-            lambda _chk=False, idx=variant_idx: self._on_select_default_variant(idx)
-        )
-        vbox.addWidget(pick_btn)
-        return card
-
     def _render_group_step(
         self, group: ControlGroup, ess_idx: int, num_groups: int
     ) -> None:
-        total_steps = 1 + num_groups
         kind_text = "On/Off Toggle" if group.kind == "toggle" else "Radio Group"
         self._step_header_label.setText(
-            f"Step {self._step_idx + 1} of {total_steps}: {group.label} "
+            f"Step {ess_idx + 1} of {num_groups}: {group.label} "
             f"({kind_text}, {len(group.options)} options)"
         )
         self._step_hint_label.setText(
@@ -1090,35 +958,11 @@ class ControlReviewDialog(QDialog):
         dlg = _ZoomPreviewDialog(f"Preview: {label}", zoom_rgba, self)
         dlg.exec()
 
-    def _on_variant_filter_edited(self, text: str) -> None:
-        self._variant_filter_text = text
-        self._populate_variant_cards()
-
-    def _on_show_all_variants(self) -> None:
-        self._show_all_variants = True
-        self._populate_variant_cards()
-
-    def _on_select_default_variant(self, variant_idx: int) -> None:
-        self._selected_default_variant = variant_idx
-        self._populate_variant_cards()
-
-    def apply_selected_default_variant(self) -> None:
-        """Anchor all controls in the current scene to the selected default variant."""
-        if self._selected_default_variant is None:
-            return
-        scene = self._compositor.get_scene(self._scene_idx)
-        anchored = apply_default_variant_to_controls(
-            scene.controls, self._selected_default_variant
-        )
-        if anchored != scene.controls:
-            self._compositor.update_scene_labels(self._scene_idx, anchored)
-            self._modified = True
-
     def _commit_active_group_edits(self) -> None:
-        if self._step_idx <= 0 or self._group_name_edit is None:
+        if self._group_name_edit is None:
             return
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx - 1
+        ess_idx = self._step_idx
         if not (0 <= ess_idx < len(essential)):
             return
         group = essential[ess_idx]
@@ -1144,7 +988,7 @@ class ControlReviewDialog(QDialog):
     def _reorder_current_option(self, src_idx: int, dst_idx: int) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx - 1
+        ess_idx = self._step_idx
         if not (0 <= ess_idx < len(essential)):
             return
         group = essential[ess_idx]
@@ -1164,7 +1008,7 @@ class ControlReviewDialog(QDialog):
     def _promote_option_to_default(self, src_idx: int) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx - 1
+        ess_idx = self._step_idx
         if not (0 <= ess_idx < len(essential)):
             return
         group = essential[ess_idx]
@@ -1183,7 +1027,7 @@ class ControlReviewDialog(QDialog):
     def _invert_current_toggle(self) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx - 1
+        ess_idx = self._step_idx
         if not (0 <= ess_idx < len(essential)):
             return
         group = essential[ess_idx]
@@ -1200,7 +1044,7 @@ class ControlReviewDialog(QDialog):
     def _move_current_group(self, delta: int) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx - 1
+        ess_idx = self._step_idx
         target = ess_idx + delta
         if not (0 <= ess_idx < len(essential) and 0 <= target < len(essential)):
             return
@@ -1210,7 +1054,7 @@ class ControlReviewDialog(QDialog):
             self._scene_idx, tuple(ess_list) + dependent
         )
         self._modified = True
-        self._step_idx = target + 1
+        self._step_idx = target
         self._render_current_step()
 
     def _on_back(self) -> None:
@@ -1220,14 +1064,9 @@ class ControlReviewDialog(QDialog):
             self._render_current_step()
 
     def _on_next(self) -> None:
+        self._commit_active_group_edits()
         essential, _ = self._compositor.ordered_controls(self._scene_idx)
-        total_steps = 1 + len(essential)
-        if self._step_idx == 0:
-            self.apply_selected_default_variant()
-        else:
-            self._commit_active_group_edits()
-
-        if self._step_idx + 1 < total_steps:
+        if self._step_idx + 1 < len(essential):
             self._step_idx += 1
             self._render_current_step()
             return
@@ -1237,10 +1076,7 @@ class ControlReviewDialog(QDialog):
         self.accept()
 
     def _on_save_and_close(self) -> None:
-        if self._step_idx == 0:
-            self.apply_selected_default_variant()
-        else:
-            self._commit_active_group_edits()
+        self._commit_active_group_edits()
         self.accept()
 
     def _on_discard_and_close(self) -> None:

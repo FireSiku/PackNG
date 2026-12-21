@@ -251,10 +251,10 @@ def test_pack_progress_dialog_runs_worker_and_updates_dual_bars(
         dlg.close()
 
 
-def test_control_review_dialog_anchor_rename_reorder_and_discard(
+def test_control_review_dialog_starts_on_groups_rename_reorder_and_discard(
     combinatorial_dataset: Path, outputs_root: Path
 ) -> None:
-    """ControlReviewDialog anchors defaults, renames/reorders options, and supports discard."""
+    """ControlReviewDialog opens directly on group 1, renames/reorders options, and supports discard."""
     _ensure_qapp()
     arc_path = outputs_root / "review_wizard_combo.packng"
     pack_inputs(
@@ -268,15 +268,8 @@ def test_control_review_dialog_anchor_rename_reorder_and_discard(
         orig_manifest = comp.manifest
         dlg = ControlReviewDialog(comp, initial_scene_idx=0)
         try:
+            # Opens directly on the first essential control group (no Set Default page)
             assert dlg.current_step_index == 0
-            # Pick variant 7 as the scene default and advance to Group 1
-            dlg._on_select_default_variant(7)
-            dlg._on_next()
-            assert dlg.current_step_index == 1
-            assert dlg.modified is True
-            assert infer_default_variant_index(comp.get_scene(0).controls, 12) == 7
-
-            # Verify large 160px option previews and inline editing + reordering
             assert dlg._group_name_edit is not None
             assert len(dlg._option_edits) >= 2
             dlg._group_name_edit.setText("Renamed Trait Axis")
@@ -284,8 +277,13 @@ def test_control_review_dialog_anchor_rename_reorder_and_discard(
             dlg._reorder_current_option(0, 1)
 
             ess, _ = comp.ordered_controls(0)
+            assert dlg.modified is True
             assert ess[0].label == "Renamed Trait Axis"
             assert ess[0].options[1].label == "Primary State"
+
+            # Stepping forward advances directly to group 2
+            dlg._on_next()
+            assert dlg.current_step_index == 1
 
             # Discarding restores the exact original manifest
             dlg._on_discard_and_close()
@@ -297,7 +295,7 @@ def test_control_review_dialog_anchor_rename_reorder_and_discard(
         # Re-open, rename, and save via Skip Remaining & Save
         dlg2 = ControlReviewDialog(comp, initial_scene_idx=0)
         try:
-            dlg2._on_next()
+            assert dlg2.current_step_index == 0
             assert dlg2._group_name_edit is not None
             dlg2._group_name_edit.setText("Saved Group Name")
             dlg2._on_save_and_close()
