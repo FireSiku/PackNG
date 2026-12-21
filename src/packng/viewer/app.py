@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import time
@@ -84,6 +85,7 @@ from packng.io_image import (
 from packng.models import (
     ControlGroup,
     MetadataRef,
+    SceneSpec,
     UnpackConfig,
     VariantSpec,
     group_essential_controls,
@@ -196,6 +198,28 @@ QListWidget::item {
 }
 QListWidget::item:selected {
     background-color: #1f3d63;
+    color: #ffffff;
+}
+QListWidget#sceneMinimap {
+    background-color: #202227;
+    border: 1px solid #3a3d45;
+    border-radius: 4px;
+    padding: 4px;
+}
+QListWidget#sceneMinimap::item {
+    border: 1px solid #32353d;
+    border-radius: 6px;
+    background-color: #26282e;
+    padding: 4px;
+    margin: 2px;
+}
+QListWidget#sceneMinimap::item:hover {
+    border: 1px solid #5e6880;
+    background-color: #2f333e;
+}
+QListWidget#sceneMinimap::item:selected {
+    border: 2px solid #4da3ff;
+    background-color: #1d3a5c;
     color: #ffffff;
 }
 QTabWidget::pane {
@@ -753,6 +777,296 @@ class ImageCanvasView(QGraphicsView):
         self._highlight_item.setTransformationMode(mode)
 
 
+PAGE_MODE_TOGGLED_SCENE_THRESHOLD: float = 0.05
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+_MINIMAP_THUMB_MAX_PX: int = 180
+_MINIMAP_BATCH_SIZE: int = 4
+_MINIMAP_LOADED_ROLE: int = int(Qt.ItemDataRole.UserRole) + 1
+
+
+def natural_sort_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    """Return a natural-order sort key comparing embedded numbers numerically."""
+    parts = _NAT_SPLIT_RE.split(text.lower())
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in parts
+        if part
+    )
+
+
+def build_natural_page_sequence(
+    scenes: tuple[SceneSpec, ...],
+) -> list[tuple[int, int]]:
+    """Order every variant across all scenes in natural filename reading order.
+
+    Args:
+        scenes: Archive scene specifications.
+
+    Returns:
+        List of ``(scene_index, variant_index)`` pairs sorted naturally by
+        ``variant.relative_path``.
+    """
+    entries: list[tuple[tuple[tuple[int, int | str], ...], int, int]] = []
+    for scene_idx, scene in enumerate(scenes):
+        for var_idx, variant in enumerate(scene.variants):
+            entries.append((natural_sort_key(variant.relative_path), scene_idx, var_idx))
+    entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [(scene_idx, var_idx) for _key, scene_idx, var_idx in entries]
+
+
+def detect_archive_page_mode(
+    scene_count: int,
+    toggled_scene_count: int,
+) -> tuple[bool, bool]:
+    """Classify whether an archive should open in Page/Story Reader mode.
+
+    Args:
+        scene_count: Total number of scenes in the archive.
+        toggled_scene_count: Number of scenes with at least one essential control group.
+
+    Returns:
+        Tuple ``(is_page_mode, has_any_toggles)``. Multi-scene archives qualify
+        for Page Mode when at most ``PAGE_MODE_TOGGLED_SCENE_THRESHOLD`` (5%)
+        of scenes have toggles, preventing an accidental single-pair overlap
+        from disrupting sequential manga/story navigation.
+    """
+    has_any_toggles = toggled_scene_count > 0
+    if scene_count <= 0:
+        return (False, False)
+    if scene_count == 1:
+        return (not has_any_toggles, has_any_toggles)
+    ratio = toggled_scene_count / scene_count
+    return (ratio <= PAGE_MODE_TOGGLED_SCENE_THRESHOLD, has_any_toggles)
+
+
+def _make_placeholder_minimap_icon(width: int = 128, height: int = 160) -> QIcon:
+    pix = QPixmap(width, height)
+    pix.fill(QColor(24, 26, 31))
+    painter = QPainter(pix)
+    painter.setPen(QPen(QColor(58, 61, 69), 1))
+    painter.drawRect(0, 0, width - 1, height - 1)
+    painter.end()
+    return QIcon(pix)
+
+
+class _SceneMinimapList(QListWidget):
+    """Responsive 2-4 column full-page minimap preview grid with lazy thumbnail loading."""
+
+    target_activated = Signal(int, int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sceneMinimap")
+        self.setViewMode(QListWidget.ViewMode.IconMode)
+        self.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.setMovement(QListWidget.Movement.Static)
+        self.setFlow(QListWidget.Flow.LeftToRight)
+        self.setWrapping(True)
+        self.setUniformItemSizes(True)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.setSpacing(6)
+
+        self._compositor: ArchiveCompositor | None = None
+        self._column_count: int = 2
+        self._placeholder_icon: QIcon = _make_placeholder_minimap_icon()
+        self._entry_row_map: dict[tuple[int, int], int] = {}
+        self._scene_row_map: dict[int, int] = {}
+        self._page_mode: bool = False
+        self._syncing: bool = False
+
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setInterval(15)
+        self._thumb_timer.timeout.connect(self._load_next_thumbnail_batch)
+
+        self.itemClicked.connect(self._on_item_activated)
+        self.itemActivated.connect(self._on_item_activated)
+        self.verticalScrollBar().valueChanged.connect(
+            lambda _v: self._ensure_timer_running()
+        )
+        self._recompute_grid_metrics()
+
+    @property
+    def column_count(self) -> int:
+        """Return current responsive column count (between 2 and 4)."""
+        return self._column_count
+
+    def stop_loading(self) -> None:
+        """Stop incremental thumbnail generation."""
+        self._thumb_timer.stop()
+
+    def populate(
+        self,
+        compositor: ArchiveCompositor,
+        *,
+        is_page_mode: bool,
+        page_sequence: list[tuple[int, int]],
+    ) -> None:
+        """Populate minimap tiles for all pages (Page Mode) or all scenes.
+
+        Args:
+            compositor: Active ArchiveCompositor for thumbnail rendering.
+            is_page_mode: True to list every page in natural order; False to list scenes.
+            page_sequence: Natural-order ``(scene_idx, variant_idx)`` sequence.
+        """
+        self._thumb_timer.stop()
+        self._compositor = compositor
+        self._page_mode = is_page_mode
+        self._entry_row_map = {}
+        self._scene_row_map = {}
+        self._syncing = True
+        self.setUpdatesEnabled(False)
+        try:
+            self.clear()
+            if is_page_mode:
+                for page_idx, (sc_idx, v_idx) in enumerate(page_sequence):
+                    scene = compositor.get_scene(sc_idx)
+                    rel_name = Path(scene.variants[v_idx].relative_path).name
+                    label = f"{page_idx + 1}. {rel_name}"
+                    item = QListWidgetItem(self._placeholder_icon, label)
+                    item.setToolTip(
+                        f"Page {page_idx + 1}: {scene.variants[v_idx].relative_path}"
+                    )
+                    item.setData(Qt.ItemDataRole.UserRole, (sc_idx, v_idx))
+                    item.setData(_MINIMAP_LOADED_ROLE, False)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
+                    row = self.count()
+                    self._entry_row_map[(sc_idx, v_idx)] = row
+                    self._scene_row_map.setdefault(sc_idx, row)
+                    self.addItem(item)
+            else:
+                for sc_idx, scene in enumerate(compositor.manifest.scenes):
+                    def_v = infer_default_variant_index(
+                        scene.controls, len(scene.variants)
+                    )
+                    v_idx = def_v if def_v is not None else 0
+                    label = f"{sc_idx + 1}. {scene.label}"
+                    item = QListWidgetItem(self._placeholder_icon, label)
+                    item.setToolTip(
+                        f"Scene {sc_idx + 1}: {scene.label} "
+                        f"({len(scene.variants)} variants)"
+                    )
+                    item.setData(Qt.ItemDataRole.UserRole, (sc_idx, v_idx))
+                    item.setData(_MINIMAP_LOADED_ROLE, False)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
+                    row = self.count()
+                    self._entry_row_map[(sc_idx, v_idx)] = row
+                    self._scene_row_map[sc_idx] = row
+                    self.addItem(item)
+            self._recompute_grid_metrics()
+        finally:
+            self.setUpdatesEnabled(True)
+            self._syncing = False
+        if self.count() > 0:
+            self._thumb_timer.start()
+
+    def sync_selection(self, scene_idx: int, variant_idx: int | None) -> None:
+        """Highlight the tile matching the active page or scene without emitting signals."""
+        row: int | None = None
+        if self._page_mode and variant_idx is not None:
+            row = self._entry_row_map.get((scene_idx, variant_idx))
+        if row is None:
+            row = self._scene_row_map.get(scene_idx)
+        if row is None or not (0 <= row < self.count()):
+            return
+        self._syncing = True
+        try:
+            if self.currentRow() != row:
+                self.setCurrentRow(row)
+                item = self.item(row)
+                if item is not None:
+                    self.scrollToItem(item)
+        finally:
+            self._syncing = False
+
+    def load_thumbnails_now(self, limit: int = 12) -> int:
+        """Synchronously render up to ``limit`` pending thumbnails (prioritizing visible items)."""
+        if self._compositor is None:
+            return 0
+        loaded = 0
+        viewport_rect = self.viewport().rect()
+        visible_rows: list[int] = []
+        deferred_rows: list[int] = []
+        for row in range(self.count()):
+            item = self.item(row)
+            if item is None or bool(item.data(_MINIMAP_LOADED_ROLE)):
+                continue
+            if self.visualItemRect(item).intersects(viewport_rect):
+                visible_rows.append(row)
+            else:
+                deferred_rows.append(row)
+        pending = visible_rows + deferred_rows
+        if not pending:
+            self._thumb_timer.stop()
+            return 0
+
+        for row in pending[: max(1, limit)]:
+            item = self.item(row)
+            if item is None:
+                continue
+            target = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(target, tuple) or len(target) != 2:
+                continue
+            sc_idx, v_idx = int(target[0]), int(target[1])
+            thumb = self._compositor.generate_variant_thumbnail(
+                sc_idx, v_idx, max_size=_MINIMAP_THUMB_MAX_PX
+            )
+            h, w, _ = thumb.shape
+            qimg = QImage(
+                thumb.data, w, h, w * 4, QImage.Format.Format_RGBA8888
+            ).copy()
+            item.setIcon(QIcon(QPixmap.fromImage(qimg)))
+            item.setData(_MINIMAP_LOADED_ROLE, True)
+            loaded += 1
+
+        if len(pending) <= loaded:
+            self._thumb_timer.stop()
+        return loaded
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """Recalculate grid columns once the viewport receives its actual geometry."""
+        super().showEvent(event)
+        self._recompute_grid_metrics()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Recompute responsive 2-4 column grid metrics when inspector width changes."""
+        super().resizeEvent(event)
+        self._recompute_grid_metrics()
+
+    def _recompute_grid_metrics(self) -> None:
+        raw_w = self.viewport().width() if self.isVisible() else max(0, self.width() - 24)
+        avail_w = max(180, raw_w - 8)
+        cols = max(2, min(4, avail_w // 120))
+        self._column_count = cols
+        cell_w = max(84, (avail_w - (cols + 1) * 6) // cols)
+        icon_w = max(64, cell_w - 14)
+        icon_h = max(80, int(icon_w * 1.25))
+        self.setIconSize(QSize(icon_w, icon_h))
+        self.setGridSize(QSize(cell_w, icon_h + 36))
+
+    def _ensure_timer_running(self) -> None:
+        if self._compositor is not None and self.count() > 0 and not self._thumb_timer.isActive():
+            for row in range(self.count()):
+                item = self.item(row)
+                if item is not None and not bool(item.data(_MINIMAP_LOADED_ROLE)):
+                    self._thumb_timer.start()
+                    return
+
+    def _load_next_thumbnail_batch(self) -> None:
+        if not self.isVisible():
+            return
+        self.load_thumbnails_now(_MINIMAP_BATCH_SIZE)
+
+    def _on_item_activated(self, item: QListWidgetItem) -> None:
+        if self._syncing:
+            return
+        target = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(target, tuple) and len(target) == 2:
+            self.target_activated.emit(int(target[0]), int(target[1]))
+
+
 class _ScenePrefetcher:
     """Single-worker background prefetcher warming neighbor scenes into LRU cache."""
 
@@ -876,6 +1190,10 @@ class PackngViewerWindow(QMainWindow):
         self._layers_list_dirty: bool = False
         self._pending_active_layer_ids: tuple[str, ...] = ()
         self._variant_row_map: dict[int, int] = {}
+        self._is_page_mode: bool = False
+        self._has_any_toggles: bool = False
+        self._page_sequence: list[tuple[int, int]] = []
+        self._page_pos_map: dict[tuple[int, int], int] = {}
         self._prefetcher = _ScenePrefetcher()
         self._prefetch_timer = QTimer(self)
         self._prefetch_timer.setSingleShot(True)
@@ -932,18 +1250,37 @@ class PackngViewerWindow(QMainWindow):
         if total <= 1:
             return
         targets: list[int] = []
-        if self._scene_idx + 1 < total:
-            targets.append(self._scene_idx + 1)
-        if self._scene_idx - 1 >= 0:
-            cur_scene = self._compositor.get_scene(self._scene_idx)
-            frame_bytes = cur_scene.canvas.width * cur_scene.canvas.height * 4
-            if frame_bytes * 4 <= self._compositor.composite_budget_bytes:
-                targets.append(self._scene_idx - 1)
+        if self._is_page_mode and self._page_sequence:
+            cur_v = self._variant_idx if self._variant_idx is not None else 0
+            cur_pos = self._page_pos_map.get((self._scene_idx, cur_v), 0)
+            if cur_pos + 1 < len(self._page_sequence):
+                nxt_sc = self._page_sequence[cur_pos + 1][0]
+                if nxt_sc != self._scene_idx:
+                    targets.append(nxt_sc)
+            if cur_pos - 1 >= 0:
+                prv_sc = self._page_sequence[cur_pos - 1][0]
+                cur_scene = self._compositor.get_scene(self._scene_idx)
+                frame_bytes = cur_scene.canvas.width * cur_scene.canvas.height * 4
+                if (
+                    prv_sc != self._scene_idx
+                    and prv_sc not in targets
+                    and frame_bytes * 4 <= self._compositor.composite_budget_bytes
+                ):
+                    targets.append(prv_sc)
+        else:
+            if self._scene_idx + 1 < total:
+                targets.append(self._scene_idx + 1)
+            if self._scene_idx - 1 >= 0:
+                cur_scene = self._compositor.get_scene(self._scene_idx)
+                frame_bytes = cur_scene.canvas.width * cur_scene.canvas.height * 4
+                if frame_bytes * 4 <= self._compositor.composite_budget_bytes:
+                    targets.append(self._scene_idx - 1)
         if targets:
             self._prefetcher.request(self._compositor, tuple(targets))
 
     def closeEvent(self, event: QEvent) -> None:
         """Stop any background load/prefetch workers and close open archive cleanly."""
+        self._minimap_list.stop_loading()
         self._prefetch_timer.stop()
         self._prefetcher.shutdown()
         if self._load_worker is not None and self._load_worker.isRunning():
@@ -1071,6 +1408,7 @@ class PackngViewerWindow(QMainWindow):
         self, archive: PackngArchive, compositor: ArchiveCompositor
     ) -> None:
         self._stop_prefetch()
+        self._minimap_list.stop_loading()
         if self._archive is not None:
             self._archive.close()
         self._archive = archive
@@ -1086,15 +1424,18 @@ class PackngViewerWindow(QMainWindow):
         self._act_review_controls.setEnabled(True)
         self.setWindowTitle(f"PackNG Viewer - {archive.path.name}")
 
+        self._refresh_archive_mode_and_tabs()
         self._populate_scene_selector()
-        self._switch_scene(0, reset_fit=True)
+        if self._is_page_mode and self._page_sequence:
+            first_scene, first_variant = self._page_sequence[0]
+            self._switch_scene(
+                first_scene, reset_fit=True, initial_variant_idx=first_variant
+            )
+        else:
+            self._switch_scene(0, reset_fit=True)
         if self._pending_review_after_load:
             self._pending_review_after_load = False
-            has_controls = any(
-                len(self._compositor.ordered_controls(i)[0]) > 0
-                for i in range(self._compositor.scene_count())
-            )
-            if has_controls:
+            if self._has_any_toggles:
                 QTimer.singleShot(0, self.open_control_review_dialog)
         if self._pending_assoc_prompt:
             self._pending_assoc_prompt = False
@@ -1151,19 +1492,19 @@ class PackngViewerWindow(QMainWindow):
         act_actual.triggered.connect(self._canvas.actual_size)
         menu_view.addAction(act_actual)
 
-        act_prev = QAction("&Previous Variant", self)
-        act_prev.setShortcuts(
+        self._act_prev = QAction("&Previous Variant", self)
+        self._act_prev.setShortcuts(
             [QKeySequence(Qt.Key.Key_PageUp), QKeySequence(Qt.Key.Key_Left)]
         )
-        act_prev.triggered.connect(lambda: self._step_variant(-1))
-        menu_view.addAction(act_prev)
+        self._act_prev.triggered.connect(lambda: self._step_variant(-1))
+        menu_view.addAction(self._act_prev)
 
-        act_next = QAction("&Next Variant", self)
-        act_next.setShortcuts(
+        self._act_next = QAction("&Next Variant", self)
+        self._act_next.setShortcuts(
             [QKeySequence(Qt.Key.Key_PageDown), QKeySequence(Qt.Key.Key_Right)]
         )
-        act_next.triggered.connect(lambda: self._step_variant(1))
-        menu_view.addAction(act_next)
+        self._act_next.triggered.connect(lambda: self._step_variant(1))
+        menu_view.addAction(self._act_next)
 
         # Settings dropdown menu
         menu_settings = self.menuBar().addMenu("&Settings")
@@ -1233,8 +1574,8 @@ class PackngViewerWindow(QMainWindow):
         self._act_rename_scene = toolbar.addWidget(self._rename_scene_btn)
         self._act_scene_sep = toolbar.addSeparator()
 
-        toolbar.addAction(act_prev)
-        toolbar.addAction(act_next)
+        toolbar.addAction(self._act_prev)
+        toolbar.addAction(self._act_next)
         toolbar.addSeparator()
         toolbar.addAction(act_fit)
         toolbar.addAction(act_actual)
@@ -1270,12 +1611,20 @@ class PackngViewerWindow(QMainWindow):
 
         self._inspector_tabs = QTabWidget(dock)
 
-        # Tab 1: Toggles
-        toggles_page = QWidget(self._inspector_tabs)
-        toggles_layout = QVBoxLayout(toggles_page)
+        # Page: Multi-scene / Manga minimap preview gallery (shown only for multi-scene archives)
+        self._scenes_page = QWidget(self._inspector_tabs)
+        scenes_layout = QVBoxLayout(self._scenes_page)
+        scenes_layout.setContentsMargins(6, 6, 6, 6)
+        self._minimap_list = _SceneMinimapList(self._scenes_page)
+        self._minimap_list.target_activated.connect(self._on_minimap_target_activated)
+        scenes_layout.addWidget(self._minimap_list)
+
+        # Page: Toggles
+        self._toggles_page = QWidget(self._inspector_tabs)
+        toggles_layout = QVBoxLayout(self._toggles_page)
         toggles_layout.setContentsMargins(6, 6, 6, 6)
 
-        self._controls_scroll = QScrollArea(toggles_page)
+        self._controls_scroll = QScrollArea(self._toggles_page)
         self._controls_scroll.setWidgetResizable(True)
         self._controls_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
@@ -1287,19 +1636,17 @@ class PackngViewerWindow(QMainWindow):
         self._controls_scroll.setWidget(self._controls_container)
         toggles_layout.addWidget(self._controls_scroll)
 
-        self._inspector_tabs.addTab(toggles_page, "Toggles")
-
-        # Tab 2: Variants in Active Scene
-        variants_page = QWidget(self._inspector_tabs)
-        variants_layout = QVBoxLayout(variants_page)
+        # Page: Variants in Active Scene
+        self._variants_page = QWidget(self._inspector_tabs)
+        variants_layout = QVBoxLayout(self._variants_page)
         variants_layout.setContentsMargins(6, 6, 6, 6)
 
-        self._variant_filter = QLineEdit(variants_page)
+        self._variant_filter = QLineEdit(self._variants_page)
         self._variant_filter.setPlaceholderText("Filter variants...")
         self._variant_filter.textChanged.connect(self._refresh_variant_list)
         variants_layout.addWidget(self._variant_filter)
 
-        self._variant_list = QListWidget(variants_page)
+        self._variant_list = QListWidget(self._variants_page)
         self._variant_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
@@ -1307,13 +1654,11 @@ class PackngViewerWindow(QMainWindow):
         self._variant_list.currentRowChanged.connect(self._on_variant_row_changed)
         variants_layout.addWidget(self._variant_list)
 
-        self._inspector_tabs.addTab(variants_page, "Variants in Active Scene")
-
-        # Tab 3: Physical Layers
-        layers_page = QWidget(self._inspector_tabs)
-        layers_layout = QVBoxLayout(layers_page)
+        # Page: Physical Layers
+        self._layers_page = QWidget(self._inspector_tabs)
+        layers_layout = QVBoxLayout(self._layers_page)
         layers_layout.setContentsMargins(6, 6, 6, 6)
-        self._layers_list = QListWidget(layers_page)
+        self._layers_list = QListWidget(self._layers_page)
         self._layers_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
@@ -1321,11 +1666,81 @@ class PackngViewerWindow(QMainWindow):
         self._layers_list.itemChanged.connect(self._on_layer_check_changed)
         layers_layout.addWidget(self._layers_list)
 
-        self._inspector_tabs.addTab(layers_page, "Physical Layers")
+        self._inspector_tabs.addTab(self._toggles_page, "Toggles")
+        self._inspector_tabs.addTab(self._variants_page, "Variants in Active Scene")
+        self._inspector_tabs.addTab(self._layers_page, "Physical Layers")
         self._inspector_tabs.currentChanged.connect(self._on_inspector_tab_changed)
 
         dock.setWidget(self._inspector_tabs)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+
+    def _refresh_archive_mode_and_tabs(self) -> None:
+        if self._compositor is None:
+            return
+        scenes = self._compositor.manifest.scenes
+        scene_count = len(scenes)
+        toggled_scenes = sum(
+            1
+            for idx in range(scene_count)
+            if len(self._compositor.ordered_controls(idx)[0]) > 0
+        )
+        self._is_page_mode, self._has_any_toggles = detect_archive_page_mode(
+            scene_count, toggled_scenes
+        )
+        self._page_sequence = build_natural_page_sequence(scenes)
+        self._page_pos_map = {
+            pair: pos for pos, pair in enumerate(self._page_sequence)
+        }
+
+        if self._is_page_mode:
+            self._act_prev.setText("&Previous Page")
+            self._act_next.setText("&Next Page")
+        else:
+            self._act_prev.setText("&Previous Variant")
+            self._act_next.setText("&Next Variant")
+
+        self._inspector_tabs.blockSignals(True)
+        try:
+            while self._inspector_tabs.count() > 0:
+                self._inspector_tabs.removeTab(0)
+
+            if scene_count <= 1:
+                self._minimap_list.stop_loading()
+                self._minimap_list.clear()
+                self._inspector_tabs.addTab(self._toggles_page, "Toggles")
+                self._inspector_tabs.addTab(
+                    self._variants_page, "Variants in Active Scene"
+                )
+                self._inspector_tabs.addTab(self._layers_page, "Physical Layers")
+            elif not self._has_any_toggles:
+                # Pure multi-scene manga/story: keep only the full-page minimap tab
+                self._inspector_tabs.addTab(self._scenes_page, "Pages")
+            elif self._is_page_mode:
+                # Mostly pages with <= 5% accidental toggle scenes: Pages first, keep detail tabs
+                self._inspector_tabs.addTab(self._scenes_page, "Pages")
+                self._inspector_tabs.addTab(self._toggles_page, "Toggles")
+                self._inspector_tabs.addTab(
+                    self._variants_page, "Variants in Active Scene"
+                )
+                self._inspector_tabs.addTab(self._layers_page, "Physical Layers")
+            else:
+                # Multi-scene variant archive: keep Toggles first and add Scenes minimap tab
+                self._inspector_tabs.addTab(self._toggles_page, "Toggles")
+                self._inspector_tabs.addTab(self._scenes_page, "Scenes")
+                self._inspector_tabs.addTab(
+                    self._variants_page, "Variants in Active Scene"
+                )
+                self._inspector_tabs.addTab(self._layers_page, "Physical Layers")
+            self._inspector_tabs.setCurrentIndex(0)
+        finally:
+            self._inspector_tabs.blockSignals(False)
+
+        if scene_count > 1:
+            self._minimap_list.populate(
+                self._compositor,
+                is_page_mode=self._is_page_mode,
+                page_sequence=self._page_sequence,
+            )
 
     def _maybe_prompt_file_association(self) -> None:
         if not is_association_supported():
@@ -1393,7 +1808,12 @@ class PackngViewerWindow(QMainWindow):
         self._act_scene_sep.setVisible(multi)
         self._syncing_ui = False
 
-    def _switch_scene(self, scene_idx: int, reset_fit: bool = True) -> None:
+    def _switch_scene(
+        self,
+        scene_idx: int,
+        reset_fit: bool = True,
+        initial_variant_idx: int | None = None,
+    ) -> None:
         if self._compositor is None:
             return
         self._scene_idx = scene_idx
@@ -1405,10 +1825,16 @@ class PackngViewerWindow(QMainWindow):
         self._rebuild_controls_panel()
         self._refresh_variant_list()
         scene = self._compositor.get_scene(scene_idx)
-        default_v = infer_default_variant_index(scene.controls, len(scene.variants))
-        self._display_variant(
-            default_v if default_v is not None else 0, reset_fit=reset_fit
-        )
+        if initial_variant_idx is not None and 0 <= initial_variant_idx < len(
+            scene.variants
+        ):
+            target_v = initial_variant_idx
+        else:
+            default_v = infer_default_variant_index(
+                scene.controls, len(scene.variants)
+            )
+            target_v = default_v if default_v is not None else 0
+        self._display_variant(target_v, reset_fit=reset_fit)
         self._schedule_neighbor_prefetch()
 
     def _rebuild_controls_panel(self) -> None:
@@ -1885,8 +2311,10 @@ class PackngViewerWindow(QMainWindow):
                     if oid == opt_id:
                         rb.setChecked(True)
         self._sync_variant_list_selection()
+        if self._compositor.scene_count() > 1:
+            self._minimap_list.sync_selection(self._scene_idx, state.variant_index)
         self._pending_active_layer_ids = state.active_layer_ids
-        if self._inspector_tabs.currentIndex() == 2:
+        if self._inspector_tabs.currentWidget() is self._layers_page:
             self._refresh_layers_list(state.active_layer_ids)
             self._layers_list_dirty = False
         else:
@@ -1894,10 +2322,21 @@ class PackngViewerWindow(QMainWindow):
         self._syncing_ui = False
 
         if state.is_exact and state.variant_index is not None:
-            self._mode_badge.setText(
-                f" Exact Variant ({state.variant_index + 1}/{len(scene.variants)}): "
-                f"{state.label} "
-            )
+            if self._is_page_mode:
+                total_pages = len(self._page_sequence)
+                page_pos = self._page_pos_map.get(
+                    (self._scene_idx, state.variant_index)
+                )
+                if total_pages > 1 and page_pos is not None:
+                    badge_text = f" Page {page_pos + 1}/{total_pages}: {state.label} "
+                else:
+                    badge_text = f" {state.label} "
+            else:
+                badge_text = (
+                    f" Exact Variant ({state.variant_index + 1}/{len(scene.variants)}): "
+                    f"{state.label} "
+                )
+            self._mode_badge.setText(badge_text)
             self._mode_badge.setStyleSheet(
                 "padding: 3px 8px; border-radius: 4px; background-color: #214a32; color: #dff7e7;"
             )
@@ -2014,9 +2453,26 @@ class PackngViewerWindow(QMainWindow):
         self._settings.setValue("highlight_subtract_occluded", style.subtract_occluded)
 
     def _on_inspector_tab_changed(self, tab_index: int) -> None:
-        if tab_index == 2 and self._layers_list_dirty and self._compositor is not None:
+        widget = self._inspector_tabs.widget(tab_index)
+        if (
+            widget is self._layers_page
+            and self._layers_list_dirty
+            and self._compositor is not None
+        ):
             self._refresh_layers_list(self._pending_active_layer_ids)
             self._layers_list_dirty = False
+        elif widget is self._scenes_page and self._compositor is not None:
+            self._minimap_list.load_thumbnails_now(_MINIMAP_BATCH_SIZE)
+
+    def _on_minimap_target_activated(self, scene_idx: int, variant_idx: int) -> None:
+        if self._compositor is None:
+            return
+        if scene_idx != self._scene_idx:
+            self._switch_scene(
+                scene_idx, reset_fit=True, initial_variant_idx=variant_idx
+            )
+        else:
+            self._display_variant(variant_idx, reset_fit=False)
 
     def _refresh_layers_list(self, active_ids: tuple[str, ...]) -> None:
         if self._compositor is None:
@@ -2074,6 +2530,19 @@ class PackngViewerWindow(QMainWindow):
     def _step_variant(self, delta: int) -> None:
         if self._compositor is None:
             return
+        if self._is_page_mode and self._page_sequence:
+            cur_var = self._variant_idx if self._variant_idx is not None else 0
+            cur_pos = self._page_pos_map.get((self._scene_idx, cur_var), 0)
+            nxt_pos = (cur_pos + delta) % len(self._page_sequence)
+            nxt_scene, nxt_var = self._page_sequence[nxt_pos]
+            if nxt_scene != self._scene_idx:
+                self._switch_scene(
+                    nxt_scene, reset_fit=True, initial_variant_idx=nxt_var
+                )
+            else:
+                self._display_variant(nxt_var, reset_fit=False)
+            return
+
         scenes = self._compositor.manifest.scenes
         cur_scene = self._scene_idx
         cur_var = self._variant_idx if self._variant_idx is not None else 0
@@ -2088,8 +2557,11 @@ class PackngViewerWindow(QMainWindow):
             self._switch_scene(next_scene, reset_fit=(next_scene != cur_scene))
         else:
             prev_scene = (cur_scene - 1) % len(scenes)
-            self._switch_scene(prev_scene, reset_fit=(prev_scene != cur_scene))
-            self._display_variant(len(scenes[prev_scene].variants) - 1, reset_fit=False)
+            self._switch_scene(
+                prev_scene,
+                reset_fit=(prev_scene != cur_scene),
+                initial_variant_idx=len(scenes[prev_scene].variants) - 1,
+            )
 
     def _on_scene_combo_changed(self, idx: int) -> None:
         if self._syncing_ui or idx < 0:
@@ -2238,6 +2710,13 @@ class PackngViewerWindow(QMainWindow):
         self._syncing_ui = True
         self._scene_combo.setCurrentIndex(self._scene_idx)
         self._syncing_ui = False
+        if self._compositor.scene_count() > 1 and not self._is_page_mode:
+            self._minimap_list.populate(
+                self._compositor,
+                is_page_mode=False,
+                page_sequence=self._page_sequence,
+            )
+            self._minimap_list.sync_selection(self._scene_idx, self._variant_idx)
 
     def _on_rename_group(self, group_id: str) -> None:
         if self._compositor is None:
@@ -2442,6 +2921,7 @@ class PackngViewerWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.modified:
             self._mark_labels_dirty()
             self._on_save_labels()
+            self._refresh_archive_mode_and_tabs()
             self._populate_scene_selector()
             self._switch_scene(dlg.current_scene_index, reset_fit=False)
 

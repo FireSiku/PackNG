@@ -567,3 +567,175 @@ def test_viewer_sidebar_groups_all_toggles_into_single_on_off_box(
         assert [g.kind for g in ess_moved] == ["toggle", "toggle", "radio"]
     finally:
         win.close()
+
+
+def test_page_mode_detection_threshold_and_natural_order_reading(
+    outputs_root: Path,
+) -> None:
+    """Manga/story archives switch to Page Mode, natural page order, and Pages minimap tab."""
+    import numpy as np
+    from PIL import Image
+
+    from packng.viewer.app import detect_archive_page_mode, natural_sort_key
+
+    # Unit checks for 5% threshold boundary and natural numeric ordering
+    assert detect_archive_page_mode(20, 0) == (True, False)
+    assert detect_archive_page_mode(20, 1) == (True, True)   # 5.0% <= 5%
+    assert detect_archive_page_mode(19, 1) == (False, True)  # 5.26% > 5%
+    assert detect_archive_page_mode(1, 0) == (True, False)
+    assert detect_archive_page_mode(1, 1) == (False, True)
+    assert sorted(["p10.png", "p2.png", "p1.png"], key=natural_sort_key) == [
+        "p1.png",
+        "p2.png",
+        "p10.png",
+    ]
+
+    app = _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_manga_pages"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(4242)
+
+    # Create 22 unrelated pages, except page_04 and page_18 share a base (accidental overlap <= 5%)
+    shared_base = rng.integers(0, 256, size=(96, 80, 3), dtype=np.uint8)
+    for page_num in range(1, 23):
+        if page_num == 4:
+            arr = shared_base.copy()
+        elif page_num == 18:
+            arr = shared_base.copy()
+            arr[10:26, 10:26] = (230, 40, 40)
+        else:
+            arr = rng.integers(0, 256, size=(96, 80, 3), dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(src_dir / f"page_{page_num:02d}.png")
+
+    arc_path = outputs_root / "viewer_manga_overlap.packng"
+    pack_inputs([src_dir], arc_path, PackConfig(compression_level=3))
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        assert win._compositor is not None
+        assert win._is_page_mode is True
+        assert win._act_prev.text() == "&Previous Page"
+        assert win._act_next.text() == "&Next Page"
+        assert "Exact Variant" not in win._mode_badge.text()
+        assert "Page 1/22:" in win._mode_badge.text()
+
+        # Stepping forward strictly follows natural filename order (03 -> 04 -> 05, NOT 04 -> 18)
+        visited_names: list[str] = []
+        for _ in range(6):
+            assert win._last_state is not None
+            visited_names.append(Path(win._last_state.label).name)
+            win._step_variant(1)
+        assert visited_names == [
+            "page_01.png",
+            "page_02.png",
+            "page_03.png",
+            "page_04.png",
+            "page_05.png",
+            "page_06.png",
+        ]
+
+        # Responsive minimap grid adapts between 2 and 4 columns with inspector width
+        assert win._minimap_list.count() == 22
+        assert win._minimap_list.load_thumbnails_now(limit=4) == 4
+        win.show()
+        win.resizeDocks([win._inspector_dock], [370], Qt.Orientation.Horizontal)
+        app.processEvents()
+        assert win._minimap_list.column_count == 2
+        win.resizeDocks([win._inspector_dock], [450], Qt.Orientation.Horizontal)
+        app.processEvents()
+        assert win._minimap_list.column_count == 3
+        win.resizeDocks([win._inspector_dock], [600], Qt.Orientation.Horizontal)
+        app.processEvents()
+        assert win._minimap_list.column_count == 4
+        assert win._minimap_list.horizontalScrollBar().maximum() == 0
+
+        # Clicking tile for page 18 jumps straight to page_18.png
+        item_18 = win._minimap_list.item(17)
+        assert item_18 is not None
+        win._minimap_list._on_item_activated(item_18)
+        assert win._last_state is not None
+        assert Path(win._last_state.label).name == "page_18.png"
+        assert "Page 18/22:" in win._mode_badge.text()
+    finally:
+        win.close()
+
+
+def test_pure_no_toggle_multi_scene_hides_toggle_and_layer_tabs(
+    outputs_root: Path,
+) -> None:
+    """Multi-scene archive with zero toggles hides Toggles, Variants, and Physical Layers tabs."""
+    import numpy as np
+    from PIL import Image
+
+    _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_pure_manga"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7331)
+    for page_num in range(1, 5):
+        arr = rng.integers(0, 256, size=(80, 64, 3), dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(src_dir / f"ch1_{page_num}.png")
+
+    arc_path = outputs_root / "viewer_pure_manga.packng"
+    pack_inputs([src_dir], arc_path, PackConfig(compression_level=3))
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        tab_titles = [
+            win._inspector_tabs.tabText(i) for i in range(win._inspector_tabs.count())
+        ]
+        assert tab_titles == ["Pages"]
+        assert win._is_page_mode is True
+        assert win._has_any_toggles is False
+        assert win._minimap_list.count() == 4
+    finally:
+        win.close()
+
+
+def test_multi_scene_with_toggles_shows_scenes_minimap_alongside_toggles(
+    outputs_root: Path,
+) -> None:
+    """Multi-scene archive with toggles displays Scenes minimap tab alongside Toggles."""
+    import numpy as np
+    from PIL import Image
+
+    _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_multi_toggled_scenes"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(8181)
+
+    for sc in range(2):
+        base = rng.integers(0, 256, size=(80 + sc * 16, 80 + sc * 16, 3), dtype=np.uint8)
+        for v_idx in range(4):
+            frame = base.copy()
+            if v_idx & 1:
+                frame[6:24, 6:24] = (220, 30, 30)
+            if v_idx & 2:
+                frame[40:60, 40:60] = (30, 30, 220)
+            Image.fromarray(frame, mode="RGB").save(
+                src_dir / f"scene{sc}_v{v_idx}.png"
+            )
+
+    arc_path = outputs_root / "viewer_multi_toggled.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        tab_titles = [
+            win._inspector_tabs.tabText(i) for i in range(win._inspector_tabs.count())
+        ]
+        assert tab_titles == [
+            "Toggles",
+            "Scenes",
+            "Variants in Active Scene",
+            "Physical Layers",
+        ]
+        assert win._is_page_mode is False
+        assert win._act_prev.text() == "&Previous Variant"
+        assert win._act_next.text() == "&Next Variant"
+        assert win._minimap_list.count() == 2
+    finally:
+        win.close()
