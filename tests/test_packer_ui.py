@@ -306,6 +306,41 @@ def test_control_review_dialog_starts_on_groups_rename_reorder_and_discard(
             dlg2.close()
 
 
+def test_review_preview_tooltips_are_explicitly_styled_and_scoped(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """Preview card stylesheets are scoped by objectName so QToolTip renders cleanly."""
+    from PySide6.QtWidgets import QFrame, QLabel
+
+    from packng.viewer.app import _DARK_STYLESHEET
+
+    _ensure_qapp()
+    assert "QToolTip" in _DARK_STYLESHEET
+    assert "color:" in _DARK_STYLESHEET.split("QToolTip", 1)[1].split("}", 1)[0]
+
+    arc_path = outputs_root / "review_tooltip_check.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+    with PackngArchive(arc_path) as arc:
+        comp = ArchiveCompositor(arc, composite_cache_mb=32)
+        dlg = ControlReviewDialog(comp, initial_scene_idx=0)
+        try:
+            cards = dlg.findChildren(QFrame, "reviewCard")
+            thumbs = dlg.findChildren(QLabel, "reviewThumb")
+            assert len(cards) >= 2
+            assert len(thumbs) >= 2
+            for card in cards:
+                assert "QFrame#reviewCard" in card.styleSheet()
+            for thumb in thumbs:
+                assert "QLabel#reviewThumb" in thumb.styleSheet()
+                assert thumb.toolTip() == "Click to inspect a larger preview of this option"
+        finally:
+            dlg.close()
+
+
 def test_viewer_window_exposes_pack_actions_and_accepts_folder_drag(
     combinatorial_dataset: Path, outputs_root: Path
 ) -> None:

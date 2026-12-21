@@ -112,6 +112,13 @@ QMainWindow, QWidget {
     color: #e6e8ec;
     font-size: 13px;
 }
+QToolTip {
+    background-color: #2b2d33;
+    color: #e6e8ec;
+    border: 1px solid #4a4f5c;
+    padding: 4px 6px;
+    border-radius: 3px;
+}
 QMenuBar {
     background-color: #26282d;
     border-bottom: 1px solid #363940;

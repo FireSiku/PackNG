@@ -874,8 +874,9 @@ class ControlReviewDialog(QDialog):
     ) -> tuple[QFrame, QLineEdit]:
         opt = group.options[opt_idx]
         card = QFrame(self._body_container)
+        card.setObjectName("reviewCard")
         card.setStyleSheet(
-            "QFrame { background-color: #26282e; border: 1px solid #3a3d45; "
+            "QFrame#reviewCard { background-color: #26282e; border: 1px solid #3a3d45; "
             "border-radius: 6px; }"
         )
         vbox = QVBoxLayout(card)
@@ -891,8 +892,10 @@ class ControlReviewDialog(QDialog):
         slot_lbl = QLabel(
             f"{slot_text} - {len(opt.support_variants)} variant(s)", card
         )
+        slot_lbl.setObjectName("reviewSlot")
         slot_lbl.setStyleSheet(
-            "border: none; background: transparent; color: #9aa4b4; font-size: 12px;"
+            "QLabel#reviewSlot { border: none; background: transparent; "
+            "color: #9aa4b4; font-size: 12px; }"
         )
         vbox.addWidget(slot_lbl)
 
@@ -903,10 +906,14 @@ class ControlReviewDialog(QDialog):
             max_size=_REVIEW_PREVIEW_SIZE,
         )
         img_lbl = _ClickableThumbLabel(card)
+        img_lbl.setObjectName("reviewThumb")
         img_lbl.setFixedSize(_REVIEW_PREVIEW_SIZE, _REVIEW_PREVIEW_SIZE)
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
         img_lbl.setToolTip("Click to inspect a larger preview of this option")
-        img_lbl.setStyleSheet("border: none; background-color: #181a1f;")
+        img_lbl.setStyleSheet(
+            "QLabel#reviewThumb { border: none; background-color: #181a1f; }"
+        )
         img_lbl.setPixmap(_rgba_to_pixmap(swatch))
         img_lbl.clicked.connect(
             lambda g_id=group.group_id, o_id=opt.option_id, lbl=opt.label: (
