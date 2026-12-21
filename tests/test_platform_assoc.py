@@ -97,3 +97,42 @@ def test_non_windows_raises_clean_runtime_error(monkeypatch: pytest.MonkeyPatch)
     assert platform_assoc.is_packng_associated() is False
     with pytest.raises(RuntimeError, match="Windows"):
         platform_assoc.register_packng_association()
+
+
+def test_build_viewer_command_frozen_uses_direct_executable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    viewer_exe = r"C:\Apps\PackNG\PackNGViewer.exe"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", viewer_exe)
+
+    cmd = platform_assoc.build_viewer_command()
+    assert cmd == f'"{viewer_exe}" "%1"'
+    assert "-m packng" not in cmd
+
+
+def test_register_and_check_frozen_association_with_mocked_winreg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store: dict[str, dict[str, str]] = {}
+    fake_winreg = _make_fake_winreg(store)
+    viewer_exe = r"C:\Apps\PackNG\PackNGViewer.exe"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", viewer_exe)
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+    monkeypatch.setattr(platform_assoc, "_notify_shell_assoc_changed", lambda: None)
+
+    assert platform_assoc.is_packng_associated() is False
+
+    platform_assoc.register_packng_association()
+    assert platform_assoc.is_packng_associated() is True
+    assert (
+        store[r"Software\Classes\PackNG.Archive\shell\open\command"][""]
+        == f'"{viewer_exe}" "%1"'
+    )
+
+    store[r"Software\Classes\PackNG.Archive\shell\open\command"][""] = (
+        r'"C:\Windows\notepad.exe" "%1"'
+    )
+    assert platform_assoc.is_packng_associated() is False
