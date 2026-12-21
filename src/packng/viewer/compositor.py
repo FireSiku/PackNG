@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import threading
-from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -14,6 +13,7 @@ import cv2
 import numpy as np
 
 from packng.archive import PackngArchive
+from packng.cache import ByteLRU
 from packng.codecs import (
     JXL_LARGE_LAYER_AREA,
     CompactDecodedLayer,
@@ -99,26 +99,24 @@ class ArchiveCompositor:
         self.archive = archive
         self._manifest = archive.manifest
         self._cache_lock = threading.Lock()
-        self._cache_budget_bytes = max(16, cache_budget_mb) * 1024 * 1024
-        self._cache_bytes = 0
-        self._layer_cache: OrderedDict[str, CompactDecodedLayer] = OrderedDict()
-        self._composite_budget_bytes = max(16, composite_cache_mb) * 1024 * 1024
-        self._composite_bytes = 0
-        self._composite_cache: OrderedDict[
-            tuple[int, tuple[str, ...]], tuple[np.ndarray, int]
-        ] = OrderedDict()
-        self._swatch_cache: dict[tuple[int, str, str, int], np.ndarray] = {}
-        self._variant_thumb_cache: dict[tuple[int, int, int], np.ndarray] = {}
-        self._region_mask_budget_bytes = 64 * 1024 * 1024
-        self._region_mask_bytes = 0
-        self._region_mask_cache: OrderedDict[
+        self._layer_cache: ByteLRU[str, CompactDecodedLayer] = ByteLRU(
+            max(16, cache_budget_mb) * 1024 * 1024
+        )
+        self._composite_cache: ByteLRU[tuple[int, tuple[str, ...]], np.ndarray] = (
+            ByteLRU(max(16, composite_cache_mb) * 1024 * 1024)
+        )
+        self._swatch_cache: ByteLRU[tuple[int, str, str, int], np.ndarray] = ByteLRU(
+            32 * 1024 * 1024
+        )
+        self._variant_thumb_cache: ByteLRU[tuple[int, int, int], np.ndarray] = ByteLRU(
+            64 * 1024 * 1024
+        )
+        self._region_mask_cache: ByteLRU[
             tuple[int, str, str, bool], tuple[BBox, np.ndarray] | None
-        ] = OrderedDict()
-        self._highlight_budget_bytes = 64 * 1024 * 1024
-        self._highlight_bytes = 0
-        self._highlight_cache: OrderedDict[
+        ] = ByteLRU(64 * 1024 * 1024)
+        self._highlight_cache: ByteLRU[
             tuple[int, str, str, HighlightStyle], tuple[np.ndarray, int, int] | None
-        ] = OrderedDict()
+        ] = ByteLRU(64 * 1024 * 1024)
         self._layer_map_cache: dict[int, dict[str, LayerSpec]] = {}
         self._ordered_controls_cache: dict[
             int, tuple[tuple[ControlGroup, ...], tuple[ControlGroup, ...]]
@@ -135,6 +133,11 @@ class ArchiveCompositor:
     def manifest(self) -> ArchiveManifest:
         """Return the current working ArchiveManifest (including unsaved label edits)."""
         return self._manifest
+
+    @property
+    def composite_budget_bytes(self) -> int:
+        """Return maximum byte budget for cached full-canvas RGBA composites."""
+        return self._composite_cache.max_bytes
 
     def scene_count(self) -> int:
         """Return total number of root scenes in the archive."""
@@ -168,7 +171,6 @@ class ArchiveCompositor:
         with self._cache_lock:
             cached = self._layer_cache.get(key)
             if cached is not None:
-                self._layer_cache.move_to_end(key)
                 return cached
 
         payload, mask_bytes = self.archive.read_layer_payloads(layer)
@@ -176,22 +178,8 @@ class ArchiveCompositor:
             layer, payload, mask_bytes, (canvas_w, canvas_h), jxl_threads=0
         )
         with self._cache_lock:
-            self._store_layer_entry_locked(key, entry)
+            self._layer_cache.put(key, entry, entry.nbytes)
         return entry
-
-    def _store_layer_entry_locked(self, key: str, entry: CompactDecodedLayer) -> None:
-        existing = self._layer_cache.pop(key, None)
-        if existing is not None:
-            self._cache_bytes -= existing.nbytes
-        item_bytes = entry.nbytes
-        while (
-            self._layer_cache
-            and self._cache_bytes + item_bytes > self._cache_budget_bytes
-        ):
-            _, evicted = self._layer_cache.popitem(last=False)
-            self._cache_bytes -= evicted.nbytes
-        self._layer_cache[key] = entry
-        self._cache_bytes += item_bytes
 
     def _prefetch_layers(
         self,
@@ -210,7 +198,6 @@ class ArchiveCompositor:
                 lid = layer.layer_id
                 cached = self._layer_cache.get(lid)
                 if cached is not None:
-                    self._layer_cache.move_to_end(lid)
                     result[lid] = cached
                 elif lid not in seen_missing:
                     seen_missing.add(lid)
@@ -284,32 +271,14 @@ class ArchiveCompositor:
 
         with self._cache_lock:
             for lid, entry in decoded_list:
-                self._store_layer_entry_locked(lid, entry)
+                self._layer_cache.put(lid, entry, entry.nbytes)
                 result[lid] = entry
 
             # Touch requested layers again so base/early layers stay MRU
             for layer in layers:
-                lid = layer.layer_id
-                if lid in self._layer_cache:
-                    self._layer_cache.move_to_end(lid)
+                self._layer_cache.touch(layer.layer_id)
 
         return result
-
-    def _store_composite_locked(
-        self, comp_key: tuple[int, tuple[str, ...]], canvas: np.ndarray
-    ) -> None:
-        existing = self._composite_cache.pop(comp_key, None)
-        if existing is not None:
-            self._composite_bytes -= existing[1]
-        item_bytes = int(canvas.nbytes)
-        while (
-            self._composite_cache
-            and self._composite_bytes + item_bytes > self._composite_budget_bytes
-        ):
-            _, (_, evicted_bytes) = self._composite_cache.popitem(last=False)
-            self._composite_bytes -= evicted_bytes
-        self._composite_cache[comp_key] = (canvas, item_bytes)
-        self._composite_bytes += item_bytes
 
     def is_scene_cached(self, scene_idx: int) -> bool:
         """Return True if the default variant composite for scene_idx is in LRU cache."""
@@ -379,7 +348,7 @@ class ArchiveCompositor:
             return False
 
         with self._cache_lock:
-            self._store_composite_locked(comp_key, canvas)
+            self._composite_cache.put(comp_key, canvas, int(canvas.nbytes))
         return True
 
     def render_layers(
@@ -408,8 +377,7 @@ class ArchiveCompositor:
         with self._cache_lock:
             cached_rgba = self._composite_cache.get(comp_key)
             if cached_rgba is not None:
-                self._composite_cache.move_to_end(comp_key)
-                return cached_rgba[0]
+                return cached_rgba
 
         entries = self._prefetch_layers(scene, [scene.base_layer, *ordered])
         base_entry = entries[scene.base_layer.layer_id]
@@ -420,7 +388,7 @@ class ArchiveCompositor:
         _blit_layers_onto_canvas(canvas, ordered, entries)
 
         with self._cache_lock:
-            self._store_composite_locked(comp_key, canvas)
+            self._composite_cache.put(comp_key, canvas, int(canvas.nbytes))
         return canvas
 
     def render_variant(self, scene_idx: int, variant_idx: int) -> CompositeResult:
@@ -539,9 +507,9 @@ class ArchiveCompositor:
                     )
                     comp_key = (scene_idx, tuple(lyr.layer_id for lyr in ordered))
                     with self._cache_lock:
-                        cached = self._composite_cache.get(comp_key)
+                        cached = self._composite_cache.peek(comp_key)
                     if cached is not None:
-                        rep_rgba = cached[0]
+                        rep_rgba = cached
                     elif base_rgba is not None:
                         if scratch_canvas is None:
                             scratch_canvas = base_rgba.copy()
@@ -557,7 +525,8 @@ class ArchiveCompositor:
                     last_rep = rep
                     last_rgba = rep_rgba
                 crop = _crop_with_context(rep_rgba, preview_bbox)
-                self._swatch_cache[cache_key] = _resize_rgba_fit(crop, swatch_size)
+                swatch_img = _resize_rgba_fit(crop, swatch_size)
+                self._swatch_cache.put(cache_key, swatch_img, int(swatch_img.nbytes))
             step += 1
 
         if progress_cb is not None:
@@ -842,38 +811,16 @@ class ArchiveCompositor:
         key: tuple[int, str, str, bool],
         value: tuple[BBox, np.ndarray] | None,
     ) -> None:
-        old = self._region_mask_cache.pop(key, None)
-        if old is not None:
-            self._region_mask_bytes -= int(old[1].nbytes)
         item_bytes = int(value[1].nbytes) if value is not None else 0
-        while (
-            self._region_mask_cache
-            and self._region_mask_bytes + item_bytes > self._region_mask_budget_bytes
-        ):
-            _, evicted = self._region_mask_cache.popitem(last=False)
-            if evicted is not None:
-                self._region_mask_bytes -= int(evicted[1].nbytes)
-        self._region_mask_cache[key] = value
-        self._region_mask_bytes += item_bytes
+        self._region_mask_cache.put(key, value, item_bytes)
 
     def _store_highlight(
         self,
         key: tuple[int, str, str, HighlightStyle],
         value: tuple[np.ndarray, int, int] | None,
     ) -> None:
-        old = self._highlight_cache.pop(key, None)
-        if old is not None:
-            self._highlight_bytes -= int(old[0].nbytes)
         item_bytes = int(value[0].nbytes) if value is not None else 0
-        while (
-            self._highlight_cache
-            and self._highlight_bytes + item_bytes > self._highlight_budget_bytes
-        ):
-            _, evicted = self._highlight_cache.popitem(last=False)
-            if evicted is not None:
-                self._highlight_bytes -= int(evicted[0].nbytes)
-        self._highlight_cache[key] = value
-        self._highlight_bytes += item_bytes
+        self._highlight_cache.put(key, value, item_bytes)
 
     def _get_cropped_region_mask(
         self,
@@ -884,8 +831,7 @@ class ArchiveCompositor:
     ) -> tuple[BBox, np.ndarray] | None:
         cache_key = (scene_idx, group_id, option_id, subtract_occluded)
         if cache_key in self._region_mask_cache:
-            self._region_mask_cache.move_to_end(cache_key)
-            return self._region_mask_cache[cache_key]
+            return self._region_mask_cache.get(cache_key)
 
         scene = self._manifest.scenes[scene_idx]
         layer_map = self._layer_map_cache[scene_idx]
@@ -1008,8 +954,7 @@ class ArchiveCompositor:
         """
         hl_key = (scene_idx, group_id, option_id, style)
         if hl_key in self._highlight_cache:
-            self._highlight_cache.move_to_end(hl_key)
-            return self._highlight_cache[hl_key]
+            return self._highlight_cache.get(hl_key)
 
         cropped = self._get_cropped_region_mask(
             scene_idx, group_id, option_id, subtract_occluded=style.subtract_occluded
@@ -1106,7 +1051,7 @@ class ArchiveCompositor:
         full_rgba = self.render_variant(scene_idx, rep_variant).rgba_pixels
         crop = _crop_with_context(full_rgba, target_opt.preview_bbox)
         swatch = _resize_rgba_fit(crop, max_size)
-        self._swatch_cache[cache_key] = swatch
+        self._swatch_cache.put(cache_key, swatch, int(swatch.nbytes))
         return swatch
 
     def generate_variant_thumbnail(
@@ -1131,7 +1076,7 @@ class ArchiveCompositor:
             return cached
         full_rgba = self.render_variant(scene_idx, variant_idx).rgba_pixels
         thumb = _resize_rgba_fit(full_rgba, max_size)
-        self._variant_thumb_cache[cache_key] = thumb
+        self._variant_thumb_cache.put(cache_key, thumb, int(thumb.nbytes))
         return thumb
 
     def _pick_default_anchored_variant(
@@ -1205,28 +1150,16 @@ class ArchiveCompositor:
 
         if changed_opts:
             default_changed = any(opt_id == "O00" for _, opt_id in changed_opts)
-            self._swatch_cache = {
-                k: v
-                for k, v in self._swatch_cache.items()
-                if k[0] != scene_idx
-                or (not default_changed and (k[1], k[2]) not in changed_opts)
-            }
-            for k in [
-                key
-                for key in self._region_mask_cache
-                if key[0] == scene_idx and (key[1], key[2]) in changed_opts
-            ]:
-                evicted = self._region_mask_cache.pop(k, None)
-                if evicted is not None:
-                    self._region_mask_bytes -= int(evicted[1].nbytes)
-            for k in [
-                key
-                for key in self._highlight_cache
-                if key[0] == scene_idx and (key[1], key[2]) in changed_opts
-            ]:
-                evicted_hl = self._highlight_cache.pop(k, None)
-                if evicted_hl is not None:
-                    self._highlight_bytes -= int(evicted_hl[0].nbytes)
+            self._swatch_cache.remove_where(
+                lambda k: k[0] == scene_idx
+                and (default_changed or (k[1], k[2]) in changed_opts)
+            )
+            self._region_mask_cache.remove_where(
+                lambda k: k[0] == scene_idx and (k[1], k[2]) in changed_opts
+            )
+            self._highlight_cache.remove_where(
+                lambda k: k[0] == scene_idx and (k[1], k[2]) in changed_opts
+            )
 
         return self._manifest
 

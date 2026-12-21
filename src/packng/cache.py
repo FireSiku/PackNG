@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Generic, TypeVar
 
 K = TypeVar("K")
@@ -48,6 +49,10 @@ class ByteLRU(Generic[K, V]):
     def __contains__(self, key: K) -> bool:
         """Return True if key is present without altering recency order."""
         return key in self._entries
+
+    def __getitem__(self, key: K) -> V:
+        """Return cached value for key without altering recency order."""
+        return self._entries[key][0]
 
     def get(self, key: K) -> V | None:
         """Look up key, promote it to MRU if present, and return its value."""
@@ -96,6 +101,14 @@ class ByteLRU(Generic[K, V]):
     def keys_snapshot(self) -> list[K]:
         """Return a snapshot list of cached keys in LRU-to-MRU order."""
         return list(self._entries.keys())
+
+    def remove_where(self, predicate: Callable[[K], bool]) -> int:
+        """Remove all entries whose key satisfies predicate and return count removed."""
+        victims = [key for key in self._entries if predicate(key)]
+        for key in victims:
+            _, evicted_bytes = self._entries.pop(key)
+            self._current_bytes -= evicted_bytes
+        return len(victims)
 
     def clear(self) -> None:
         """Remove all entries and reset tracked bytes to zero."""

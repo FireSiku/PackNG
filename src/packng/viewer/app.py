@@ -6,7 +6,6 @@ import os
 import sys
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -75,6 +74,7 @@ from packng.archive import (
     unpack_archive,
     update_manifest,
 )
+from packng.cache import ByteLRU
 from packng.io_image import (
     compute_pixel_sha256,
     convert_canvas_to_export_mode,
@@ -598,11 +598,9 @@ class ImageCanvasView(QGraphicsView):
         self._has_image = False
         self._pending_fit = False
         self._fit_mode = True
-        self._pixmap_cache_budget_bytes = 512 * 1024 * 1024
-        self._pixmap_cache_bytes = 0
-        self._pixmap_cache: OrderedDict[
-            tuple[int, tuple[str, ...]], tuple[QPixmap, int]
-        ] = OrderedDict()
+        self._pixmap_cache: ByteLRU[tuple[int, tuple[str, ...]], QPixmap] = ByteLRU(
+            512 * 1024 * 1024
+        )
 
     @property
     def is_fit_mode(self) -> bool:
@@ -612,17 +610,14 @@ class ImageCanvasView(QGraphicsView):
     def clear_pixmap_cache(self) -> None:
         """Release cached QPixmap entries (e.g., when opening a different archive)."""
         self._pixmap_cache.clear()
-        self._pixmap_cache_bytes = 0
 
     def display_cached_pixmap(
         self, cache_key: tuple[int, tuple[str, ...]], reset_fit: bool = False
     ) -> bool:
         """Display an already-cached QPixmap without compositing or RGBA upload."""
-        entry = self._pixmap_cache.get(cache_key)
-        if entry is None:
+        pixmap = self._pixmap_cache.get(cache_key)
+        if pixmap is None:
             return False
-        self._pixmap_cache.move_to_end(cache_key)
-        pixmap = entry[0]
         self._pixmap_item.setPixmap(pixmap)
         self._scene.setSceneRect(0, 0, pixmap.width(), pixmap.height())
         self._has_image = True
@@ -638,26 +633,14 @@ class ImageCanvasView(QGraphicsView):
     ) -> None:
         """Display a contiguous RGBA uint8 NumPy array on the canvas."""
         height, width, _ = rgba.shape
-        pixmap: QPixmap | None = None
-        if cache_key is not None and cache_key in self._pixmap_cache:
-            self._pixmap_cache.move_to_end(cache_key)
-            pixmap = self._pixmap_cache[cache_key][0]
+        pixmap = self._pixmap_cache.get(cache_key) if cache_key is not None else None
         if pixmap is None:
             qimg = QImage(
                 rgba.data, width, height, width * 4, QImage.Format.Format_RGBA8888
             )
             pixmap = QPixmap.fromImage(qimg)
             if cache_key is not None:
-                item_bytes = width * height * 4
-                while (
-                    self._pixmap_cache
-                    and self._pixmap_cache_bytes + item_bytes
-                    > self._pixmap_cache_budget_bytes
-                ):
-                    _, (_, evicted_bytes) = self._pixmap_cache.popitem(last=False)
-                    self._pixmap_cache_bytes -= evicted_bytes
-                self._pixmap_cache[cache_key] = (pixmap, item_bytes)
-                self._pixmap_cache_bytes += item_bytes
+                self._pixmap_cache.put(cache_key, pixmap, width * height * 4)
 
         self._pixmap_item.setPixmap(pixmap)
         self._scene.setSceneRect(0, 0, width, height)
@@ -943,7 +926,7 @@ class PackngViewerWindow(QMainWindow):
         if self._scene_idx - 1 >= 0:
             cur_scene = self._compositor.get_scene(self._scene_idx)
             frame_bytes = cur_scene.canvas.width * cur_scene.canvas.height * 4
-            if frame_bytes * 4 <= self._compositor._composite_budget_bytes:
+            if frame_bytes * 4 <= self._compositor.composite_budget_bytes:
                 targets.append(self._scene_idx - 1)
         if targets:
             self._prefetcher.request(self._compositor, tuple(targets))
