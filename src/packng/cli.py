@@ -422,7 +422,7 @@ def _cmd_view(args: argparse.Namespace) -> int:
     except ImportError as exc:
         print(
             "PySide6 is required for the desktop viewer. "
-            "Install it with: pip install -e \".[viewer]\"",
+            "Install it with: pip install \".[viewer]\"",
             file=sys.stderr,
         )
         raise RuntimeError(f"Viewer import failed: {exc}") from exc
