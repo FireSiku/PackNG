@@ -127,6 +127,7 @@ def calculate_total(items: list[dict], tax_rate: float = 0.0) -> float:
 ## Version Control
 
 - **MUST** write clear, descriptive commit messages
+- **NEVER** commit changes in the same turn that they are written; **MUST** stop after finishing edits and tests, present a summary of the changes and planned commits, and wait for the user to review and accept the changes before running `git commit`
 - **NEVER** commit commented-out code; delete it
 - **NEVER** commit debug print statements or breakpoints
 - **NEVER** commit credentials or sensitive data
@@ -137,6 +138,7 @@ def calculate_total(items: list[dict], tax_rate: float = 0.0) -> float:
 
 ## Before Committing
 
+- [ ] User has reviewed the summary, planned commits, and accepted the file changes
 - [ ] All tests pass
 - [ ] All functions have docstrings and type hints
 - [ ] No commented-out code or debug statements
