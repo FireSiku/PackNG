@@ -17,7 +17,6 @@ from typing import TypeVar
 import cv2
 import networkx as nx
 import numpy as np
-from PIL import Image
 
 from packng.cache import ByteLRU
 from packng.io_image import (
@@ -250,56 +249,6 @@ class _ScannedResBucket:
     ref_pixels: np.ndarray | None
     ever_changed: np.ndarray | None
     had_non_exact_drop: bool = False
-
-
-def partition_scenes(
-    discovered: list[DiscoveredImage],
-    config: PackConfig,
-) -> list[SceneInput]:
-    """Partition discovered images into independent root scenes.
-
-    Splits by (width, height) by default (or (subfolder, width, height) when
-    config.split_subfolders is True). Unless config.auto_split_scenes is False,
-    same-resolution buckets are further split into connected components using
-    the hybrid rule: textured exact pixel diff <= scene_diff_threshold OR
-    256x256 Sobel edge_NCC >= scene_edge_threshold.
-
-    Args:
-        discovered: Naturally sorted list of DiscoveredImage entries.
-        config: PackConfig controlling splitting behavior and thresholds.
-
-    Returns:
-        Ordered list of SceneInput buckets.
-    """
-    buckets, bucket_order = _group_resolution_buckets(discovered, config)
-
-    raw_scenes: list[tuple[str, list[DiscoveredImage]]] = []
-    for key in bucket_order:
-        folder_key, _, _ = key
-        items = buckets[key]
-        if not config.auto_split_scenes or len(items) <= 1:
-            raw_scenes.append((folder_key, items))
-            continue
-        sub_groups = _cluster_same_resolution_bucket(items, config)
-        for group in sub_groups:
-            raw_scenes.append((folder_key, group))
-
-    for _, items in raw_scenes:
-        items.sort(key=lambda entry: natural_sort_key(entry.relative_path))
-    labels = _assign_scene_labels(raw_scenes)
-
-    scenes: list[SceneInput] = []
-    for idx, ((_, items), label) in enumerate(zip(raw_scenes, labels)):
-        scenes.append(
-            SceneInput(
-                scene_index=idx,
-                label=label,
-                width=items[0].width,
-                height=items[0].height,
-                images=tuple(items),
-            )
-        )
-    return scenes
 
 
 def curate_and_partition_scenes(
@@ -2942,17 +2891,6 @@ def _group_resolution_buckets(
     return buckets, bucket_order
 
 
-def _cluster_same_resolution_bucket(
-    items: list[DiscoveredImage], config: PackConfig
-) -> list[list[DiscoveredImage]]:
-    count = len(items)
-    workers = _resolve_io_workers(config.max_workers, count)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        fps = list(pool.map(_compute_scene_fingerprint, items))
-    index_groups = _cluster_fingerprints(fps, config)
-    return [[items[i] for i in group] for group in index_groups]
-
-
 def _cluster_and_scan_bucket(
     items: list[DiscoveredImage],
     config: PackConfig,
@@ -3383,20 +3321,6 @@ def _pair_passes_affine_overlay(
         if min_corr >= _SCENE_AFFINE_MIN_CORR:
             return True
     return False
-
-
-def _compute_scene_fingerprint(entry: DiscoveredImage) -> _SceneFingerprint:
-    if entry.abs_path.suffix.lower() == ".png":
-        raw_bytes = entry.abs_path.read_bytes()
-        cv_arr = cv2.imdecode(
-            np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR
-        )
-        if cv_arr is not None and cv_arr.dtype == np.uint8 and cv_arr.ndim == 3:
-            rgb = cv2.cvtColor(cv_arr, cv2.COLOR_BGR2RGB)
-            return _compute_fingerprint_from_pixels(rgb)
-    with Image.open(entry.abs_path) as im:
-        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-    return _compute_fingerprint_from_pixels(rgb)
 
 
 def _compute_fingerprint_from_pixels(

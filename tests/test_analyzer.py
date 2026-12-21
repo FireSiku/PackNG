@@ -10,6 +10,7 @@ from PIL import Image
 
 from packng.analyzer import (
     ActiveMatrix,
+    SceneInput,
     _build_bit_to_majors,
     _build_delta_patches,
     _build_split_plan,
@@ -23,13 +24,19 @@ from packng.analyzer import (
     factorize_scene,
     infer_scene_controls,
     partition_and_scan_scenes,
-    partition_scenes,
     scan_scene,
 )
 from packng.archive import PackngArchive, pack_inputs
-from packng.io_image import discover_images
+from packng.io_image import DiscoveredImage, discover_images
 from packng.models import BBox, CanvasSpec, PackConfig, find_dependent_group_ids
 from packng.viewer.compositor import ArchiveCompositor
+
+
+def partition_scenes(
+    discovered: list[DiscoveredImage], config: PackConfig
+) -> list[SceneInput]:
+    """Test helper returning only SceneInput objects from partition_and_scan_scenes."""
+    return [sc for sc, _ in partition_and_scan_scenes(discovered, config)]
 
 
 def test_partition_scenes_keeps_artist_subfolders_together_by_default(
@@ -872,19 +879,16 @@ def test_single_pass_extraction_matches_tied_and_multiword_run_store_paths(
 def test_partition_and_scan_scenes_matches_separate_partition_and_scan(
     combinatorial_dataset: Path, multi_scene_dataset: Path
 ) -> None:
-    """Unified partition_and_scan_scenes matches separate partition_scenes + scan_scene."""
+    """Unified partition_and_scan_scenes pre-scans match standalone scan_scene."""
     cfg = PackConfig(auto_split_scenes=True)
     for ds_dir in (combinatorial_dataset, multi_scene_dataset):
         discovered, _ = discover_images([ds_dir])
-        ref_scenes = partition_scenes(discovered, cfg)
-        ref_scans = [scan_scene(sc) for sc in ref_scenes]
-
         unified = partition_and_scan_scenes(discovered, cfg)
-        assert len(unified) == len(ref_scenes)
-        for (sc_u, scan_u), sc_r, scan_r in zip(unified, ref_scenes, ref_scans):
-            assert sc_u == sc_r
+        assert len(unified) >= 1
+        for sc_u, scan_u in unified:
             if scan_u is None:
                 continue
+            scan_r = scan_scene(sc_u)
             assert scan_u.storage_channels == scan_r.storage_channels
             assert np.array_equal(scan_u.ever_changed, scan_r.ever_changed)
             assert np.array_equal(scan_u.reference_canvas, scan_r.reference_canvas)
