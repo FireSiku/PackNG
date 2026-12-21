@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from packng.models import BBox, ControlGroup, TraitOption, reorder_control_options
+from packng.models import (
+    BBox,
+    ControlGroup,
+    TraitOption,
+    group_essential_controls,
+    invert_toggle_group,
+    move_control_section,
+    move_toggle_within_section,
+    reorder_control_options,
+)
 
 
 def test_reorder_generic_option_back_to_slot_zero_restores_default_label() -> None:
@@ -62,3 +71,66 @@ def test_reorder_custom_options_never_overwritten_with_default() -> None:
         "Red Triangle",
         "Blue Square",
     ]
+
+
+def test_group_move_and_invert_on_off_toggles_section() -> None:
+    """All 2-state toggles consolidate into one section with independent invert and row moves."""
+    bbox = BBox(0, 0, 16, 16)
+    radio = ControlGroup(
+        group_id="G00",
+        label="Shape",
+        kind="radio",
+        options=(
+            TraitOption("O00", "Default", (0, 1, 2, 3), bbox),
+            TraitOption("O01", "Circle", (4, 5, 6, 7), bbox),
+            TraitOption("O02", "Triangle", (8, 9, 10, 11), bbox),
+        ),
+    )
+    t1 = ControlGroup(
+        group_id="G01",
+        label="Red Bar",
+        kind="toggle",
+        options=(
+            TraitOption("O00", "Default", (0, 2, 4, 6, 8, 10), bbox),
+            TraitOption("O01", "Red Bar", (1, 3, 5, 7, 9, 11), bbox),
+        ),
+    )
+    t2 = ControlGroup(
+        group_id="G02",
+        label="Blue Dot",
+        kind="toggle",
+        options=(
+            TraitOption("O00", "Default", (0, 1, 4, 5, 8, 9), bbox),
+            TraitOption("O01", "Blue Dot", (2, 3, 6, 7, 10, 11), bbox),
+        ),
+    )
+    t3 = ControlGroup(
+        group_id="G03",
+        label="Green Stripe",
+        kind="toggle",
+        options=(
+            TraitOption("O00", "Default", (0, 1, 2, 3, 4, 5), bbox),
+            TraitOption("O01", "Green Stripe", (6, 7, 8, 9, 10, 11), bbox),
+        ),
+    )
+
+    sections = group_essential_controls((radio, t1, t2, t3))
+    assert len(sections) == 2
+    assert sections[0].kind == "radio"
+    assert sections[1].kind == "toggles"
+    assert [g.group_id for g in sections[1].groups] == ["G01", "G02", "G03"]
+
+    # Moving the On/Off Toggles section up moves all 3 toggles ahead of the radio group
+    moved_sec = move_control_section((radio, t1, t2, t3), 1, -1)
+    assert [g.group_id for g in moved_sec] == ["G01", "G02", "G03", "G00"]
+
+    # Moving one toggle within the section swaps only adjacent toggle rows
+    moved_row = move_toggle_within_section((radio, t1, t2, t3), "G02", -1)
+    assert [g.group_id for g in moved_row] == ["G00", "G02", "G01", "G03"]
+
+    # Inverting a toggle with generic Default OFF keeps Default on O00 and active name on O01
+    inverted = invert_toggle_group(t2)
+    assert inverted.options[0].label == "Default"
+    assert inverted.options[1].label == "Blue Dot"
+    assert inverted.options[0].support_variants == t2.options[1].support_variants
+    assert inverted.options[1].support_variants == t2.options[0].support_variants

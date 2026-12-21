@@ -420,6 +420,89 @@ def test_control_review_scene_names_page_and_zero_group_filtering(
             dlg.close()
 
 
+def test_control_review_consolidates_three_toggles_into_paired_3x2_grid(
+    outputs_root: Path,
+) -> None:
+    """Three binary toggles render on one On/Off Toggles page with independent Swap and row Up/Down."""
+    import numpy as np
+    from PIL import Image
+    from PySide6.QtWidgets import QFrame, QLabel
+
+    _ensure_qapp()
+    src_dir = outputs_root / "ds_review_three_toggles"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(2026)
+    base = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+
+    # 2 x 2 x 2 = 8 variants -> 3 independent binary toggles
+    for mask in range(8):
+        frame = base.copy()
+        if mask & 1:
+            frame[4:24, 4:24] = (230, 30, 30)
+        if mask & 2:
+            frame[4:24, 68:88] = (30, 220, 30)
+        if mask & 4:
+            frame[68:88, 36:56] = (30, 30, 230)
+        Image.fromarray(frame, mode="RGB").save(src_dir / f"t_{mask:02d}.png")
+
+    arc_path = outputs_root / "review_three_toggles.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        comp = ArchiveCompositor(arc, composite_cache_mb=32)
+        ess_before, _ = comp.ordered_controls(0)
+        assert len(ess_before) == 3
+        assert all(g.kind == "toggle" for g in ess_before)
+
+        dlg = ControlReviewDialog(comp, initial_scene_idx=0)
+        try:
+            assert dlg.on_scene_names_page is False
+            assert dlg.current_step_index == 0
+            assert "On/Off Toggles" in dlg._step_header_label.text()
+
+            # 3 paired rows, each with exactly 2 preview thumbnails (3x2 grid)
+            rows = dlg.findChildren(QFrame, "reviewToggleRow")
+            assert len(rows) == 3
+            for row in rows:
+                assert len(row.findChildren(QLabel, "reviewThumb")) == 2
+
+            assert len(dlg._toggle_row_edits) == 3
+            gid0, gid1, gid2 = (gid for gid, _ in dlg._toggle_row_edits)
+            dlg._toggle_row_edits[0][1].setText("Red Corner")
+            dlg._toggle_row_edits[1][1].setText("Green Corner")
+            dlg._toggle_row_edits[2][1].setText("Blue Bottom")
+
+            # Swapping OFF/ON on toggle #2 affects ONLY toggle #2
+            before_map = {g.group_id: g for g in comp.ordered_controls(0)[0]}
+            dlg._invert_toggle_by_id(gid1)
+            after_inv = {g.group_id: g for g in comp.ordered_controls(0)[0]}
+            assert (
+                after_inv[gid1].options[0].support_variants
+                == before_map[gid1].options[1].support_variants
+            )
+            assert (
+                after_inv[gid0].options[0].support_variants
+                == before_map[gid0].options[0].support_variants
+            )
+            assert (
+                after_inv[gid2].options[0].support_variants
+                == before_map[gid2].options[0].support_variants
+            )
+            assert after_inv[gid1].options[1].label == "Green Corner"
+
+            # Moving toggle #2 Up moves its entire paired row to row 0
+            dlg._move_toggle_row(gid1, -1)
+            ess_moved, _ = comp.ordered_controls(0)
+            assert [g.group_id for g in ess_moved] == [gid1, gid0, gid2]
+            assert [gid for gid, _ in dlg._toggle_row_edits] == [gid1, gid0, gid2]
+        finally:
+            dlg.close()
+
+
 def test_viewer_window_exposes_pack_actions_and_accepts_folder_drag(
     combinatorial_dataset: Path, outputs_root: Path
 ) -> None:

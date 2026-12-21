@@ -495,3 +495,75 @@ def test_viewer_background_prefetch_warms_next_scene_and_stops_cleanly(
         assert win._compositor.is_scene_cached(2) is True
     finally:
         win.close()
+
+
+def test_viewer_sidebar_groups_all_toggles_into_single_on_off_box(
+    outputs_root: Path,
+) -> None:
+    """Viewer sidebar places all essential 2-state toggles into one On/Off Toggles QGroupBox."""
+    import numpy as np
+    from PIL import Image
+    from PySide6.QtWidgets import QGroupBox
+
+    _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_single_toggles_box"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(9090)
+    base = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+
+    # 3 radio states x 2 toggle A x 2 toggle B = 12 variants
+    for r_idx in range(3):
+        for t_a in range(2):
+            for t_b in range(2):
+                frame = base.copy()
+                if r_idx == 1:
+                    frame[4:28, 4:44] = (200, 40, 40)
+                elif r_idx == 2:
+                    frame[4:28, 4:44] = (40, 200, 40)
+                if t_a:
+                    frame[64:88, 4:28] = (40, 40, 220)
+                if t_b:
+                    frame[64:88, 64:88] = (220, 200, 30)
+                Image.fromarray(frame, mode="RGB").save(
+                    src_dir / f"v_r{r_idx}_a{t_a}_b{t_b}.png"
+                )
+
+    arc_path = outputs_root / "viewer_single_toggles_box.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        assert win._compositor is not None
+        assert len(win._group_widgets) == 1
+        assert len(win._toggle_widgets) == 2
+
+        toggle_boxes = win._controls_scroll.findChildren(
+            QGroupBox, "onOffTogglesGroup"
+        )
+        assert len(toggle_boxes) == 1
+        assert toggle_boxes[0].title() == "On/Off Toggles"
+
+        # Moving the second toggle up inside On/Off Toggles reorders only the toggles
+        toggles_before = [
+            g.group_id
+            for g in win._compositor.ordered_controls(0)[0]
+            if g.kind == "toggle"
+        ]
+        win._on_move_toggle(toggles_before[1], -1)
+        toggles_after = [
+            g.group_id
+            for g in win._compositor.ordered_controls(0)[0]
+            if g.kind == "toggle"
+        ]
+        assert toggles_after == [toggles_before[1], toggles_before[0]]
+
+        # Moving the On/Off Toggles section up moves both toggles ahead of the radio group
+        win._on_move_section(1, -1)
+        ess_moved = win._compositor.ordered_controls(0)[0]
+        assert [g.kind for g in ess_moved] == ["toggle", "toggle", "radio"]
+    finally:
+        win.close()

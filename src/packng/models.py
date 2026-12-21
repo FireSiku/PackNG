@@ -713,6 +713,143 @@ def reorder_control_options(
     return replace(group, options=tuple(updated))
 
 
+@dataclass(frozen=True, slots=True)
+class ControlSection:
+    """Visual control section: either one radio group or the combined On/Off Toggles block."""
+
+    kind: Literal["radio", "toggles"]
+    groups: tuple[ControlGroup, ...]
+
+
+def is_binary_toggle(group: ControlGroup) -> bool:
+    """Return True when ``group`` is a 2-state ON/OFF toggle control."""
+    return group.kind == "toggle" and len(group.options) == 2
+
+
+def group_essential_controls(
+    essential: tuple[ControlGroup, ...],
+) -> tuple[ControlSection, ...]:
+    """Consolidate all 2-state essential toggles into one On/Off Toggles section.
+
+    Preserves the position of the first toggle relative to radio groups so
+    top-down priority ordering matches the displayed UI sections.
+
+    Args:
+        essential: Ordered tuple of essential scene ControlGroup objects.
+
+    Returns:
+        Ordered tuple of ControlSection objects.
+    """
+    toggles = tuple(ctrl for ctrl in essential if is_binary_toggle(ctrl))
+    sections: list[ControlSection] = []
+    toggles_inserted = False
+    for ctrl in essential:
+        if is_binary_toggle(ctrl):
+            if not toggles_inserted:
+                sections.append(ControlSection(kind="toggles", groups=toggles))
+                toggles_inserted = True
+        else:
+            sections.append(ControlSection(kind="radio", groups=(ctrl,)))
+    return tuple(sections)
+
+
+def flatten_control_sections(
+    sections: tuple[ControlSection, ...] | list[ControlSection],
+) -> tuple[ControlGroup, ...]:
+    """Flatten visual control sections back into an ordered tuple of ControlGroups.
+
+    Args:
+        sections: Sequence of ControlSection objects.
+
+    Returns:
+        Flattened tuple of ControlGroup objects.
+    """
+    return tuple(group for sec in sections for group in sec.groups)
+
+
+def invert_toggle_group(group: ControlGroup) -> ControlGroup:
+    """Swap OFF (O00) and ON (O01) states of a 2-state toggle group.
+
+    When the OFF option uses the generic ``Default`` label and the ON option
+    carries a distinct label, keeps ``Default`` on slot 0 (OFF) and preserves
+    the active toggle label on slot 1 (ON).
+
+    Args:
+        group: 2-state toggle ControlGroup to invert.
+
+    Returns:
+        Updated ControlGroup with swapped option support and preserved IDs.
+
+    Raises:
+        ValueError: If ``group`` does not have exactly 2 options.
+    """
+    if len(group.options) != 2:
+        raise ValueError(
+            f"invert_toggle_group requires exactly 2 options, got {len(group.options)}"
+        )
+    opt_off, opt_on = group.options
+    if opt_off.label == "Default" and opt_on.label != "Default":
+        new_off = replace(opt_on, option_id="O00", label="Default")
+        new_on = replace(opt_off, option_id="O01", label=opt_on.label)
+    else:
+        new_off = replace(opt_on, option_id="O00")
+        new_on = replace(opt_off, option_id="O01")
+    return replace(group, options=(new_off, new_on))
+
+
+def move_control_section(
+    essential: tuple[ControlGroup, ...],
+    section_idx: int,
+    delta: int,
+) -> tuple[ControlGroup, ...]:
+    """Move a radio group or the entire On/Off Toggles section by ``delta`` slots.
+
+    Args:
+        essential: Current essential controls tuple.
+        section_idx: Zero-based index into ``group_essential_controls(essential)``.
+        delta: Relative slot offset (e.g., ``-1`` for up, ``+1`` for down).
+
+    Returns:
+        Reordered essential controls tuple (unchanged if target is out of range).
+    """
+    sections = list(group_essential_controls(essential))
+    target = section_idx + delta
+    if not (0 <= section_idx < len(sections) and 0 <= target < len(sections)):
+        return essential
+    sections[section_idx], sections[target] = sections[target], sections[section_idx]
+    return flatten_control_sections(sections)
+
+
+def move_toggle_within_section(
+    essential: tuple[ControlGroup, ...],
+    group_id: str,
+    delta: int,
+) -> tuple[ControlGroup, ...]:
+    """Move one toggle up or down inside the consolidated On/Off Toggles section.
+
+    Args:
+        essential: Current essential controls tuple.
+        group_id: Identifier of the toggle group to move.
+        delta: Relative offset within the toggles section (``-1`` or ``+1``).
+
+    Returns:
+        Updated essential controls tuple (unchanged if move is out of bounds).
+    """
+    sections = list(group_essential_controls(essential))
+    for sec_idx, sec in enumerate(sections):
+        if sec.kind != "toggles":
+            continue
+        toggles = list(sec.groups)
+        pos = next((i for i, g in enumerate(toggles) if g.group_id == group_id), -1)
+        target = pos + delta
+        if pos < 0 or not (0 <= target < len(toggles)):
+            return essential
+        toggles[pos], toggles[target] = toggles[target], toggles[pos]
+        sections[sec_idx] = ControlSection(kind="toggles", groups=tuple(toggles))
+        return flatten_control_sections(sections)
+    return essential
+
+
 def apply_default_variant_to_controls(
     controls: tuple[ControlGroup, ...],
     variant_idx: int,

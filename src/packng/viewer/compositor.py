@@ -27,6 +27,8 @@ from packng.models import (
     SceneSpec,
     TraitOption,
     find_dependent_group_ids,
+    flatten_control_sections,
+    group_essential_controls,
     infer_default_variant_index,
 )
 
@@ -574,7 +576,8 @@ class ArchiveCompositor:
             return cached
         scene = self._manifest.scenes[scene_idx]
         dep_ids = self.identify_dependent_groups(scene_idx)
-        essential = tuple(c for c in scene.controls if c.group_id not in dep_ids)
+        raw_essential = tuple(c for c in scene.controls if c.group_id not in dep_ids)
+        essential = flatten_control_sections(group_essential_controls(raw_essential))
         dependent = tuple(c for c in scene.controls if c.group_id in dep_ids)
         result = (essential, dependent)
         self._ordered_controls_cache[scene_idx] = result

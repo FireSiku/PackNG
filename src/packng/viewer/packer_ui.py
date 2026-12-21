@@ -43,7 +43,11 @@ from packng.models import (
     PackProgress,
     PackStats,
     ProgressMonitor,
+    group_essential_controls,
     infer_default_variant_index,
+    invert_toggle_group,
+    move_control_section,
+    move_toggle_within_section,
     reorder_control_options,
 )
 from packng.viewer.compositor import ArchiveCompositor
@@ -649,13 +653,14 @@ class ControlReviewDialog(QDialog):
             for idx in range(compositor.scene_count())
             if compositor.ordered_controls(idx)[0]
         ]
-        # step_idx indexes essential groups 0..K-1 of the active reviewable scene.
+        # step_idx indexes visual control sections 0..S-1 of the active reviewable scene.
         self._step_idx: int = 0
         self._on_scene_names_page: bool = False
         self._focus_scene_idx: int | None = None
         self._modified: bool = False
         self._group_name_edit: QLineEdit | None = None
         self._option_edits: list[QLineEdit] = []
+        self._toggle_row_edits: list[tuple[str, QLineEdit]] = []
         self._scene_name_edits: list[tuple[int, QLineEdit]] = []
         self._syncing: bool = False
 
@@ -760,8 +765,9 @@ class ControlReviewDialog(QDialog):
         for idx in self._reviewable_scenes:
             sc = self._compositor.get_scene(idx)
             ess, _ = self._compositor.ordered_controls(idx)
+            sec_count = len(group_essential_controls(ess))
             self._scene_combo.addItem(
-                f"{idx + 1}. {sc.label} ({len(sc.variants)} vars, {len(ess)} groups)",
+                f"{idx + 1}. {sc.label} ({len(sc.variants)} vars, {sec_count} groups)",
                 idx,
             )
         target_data = _SCENE_NAMES_PAGE if self._on_scene_names_page else self._scene_idx
@@ -825,6 +831,7 @@ class ControlReviewDialog(QDialog):
     def _clear_body(self) -> None:
         self._group_name_edit = None
         self._option_edits = []
+        self._toggle_row_edits = []
         self._scene_name_edits = []
         while self._body_layout.count():
             item = self._body_layout.takeAt(0)
@@ -858,13 +865,19 @@ class ControlReviewDialog(QDialog):
             return
 
         essential, _ = self._compositor.ordered_controls(self._scene_idx)
-        if not essential:
+        sections = group_essential_controls(essential)
+        if not sections:
             self._load_scene_names_page(focus_scene_idx=self._scene_idx)
             return
 
-        self._step_idx = max(0, min(self._step_idx, len(essential) - 1))
-        group = essential[self._step_idx]
-        self._render_group_step(group, self._step_idx, len(essential))
+        self._step_idx = max(0, min(self._step_idx, len(sections) - 1))
+        section = sections[self._step_idx]
+        if section.kind == "toggles":
+            self._render_toggles_section_step(
+                section.groups, self._step_idx, len(sections)
+            )
+        else:
+            self._render_group_step(section.groups[0], self._step_idx, len(sections))
 
         rev_pos = (
             self._reviewable_scenes.index(self._scene_idx)
@@ -878,7 +891,7 @@ class ControlReviewDialog(QDialog):
         )
         has_next_scene = rev_pos >= 0 and rev_pos + 1 < len(self._reviewable_scenes)
         self._back_btn.setEnabled(has_prev)
-        is_last_step = self._step_idx >= len(essential) - 1
+        is_last_step = self._step_idx >= len(sections) - 1
         if is_last_step and has_next_scene:
             self._next_btn.setText("Next Scene >")
         elif is_last_step:
@@ -981,12 +994,11 @@ class ControlReviewDialog(QDialog):
         dlg.exec()
 
     def _render_group_step(
-        self, group: ControlGroup, ess_idx: int, num_groups: int
+        self, group: ControlGroup, sec_idx: int, num_sections: int
     ) -> None:
-        kind_text = "On/Off Toggle" if group.kind == "toggle" else "Radio Group"
         self._step_header_label.setText(
-            f"Step {ess_idx + 1} of {num_groups}: {group.label} "
-            f"({kind_text}, {len(group.options)} options)"
+            f"Step {sec_idx + 1} of {num_sections}: {group.label} "
+            f"(Radio Group, {len(group.options)} options)"
         )
         self._step_hint_label.setText(
             "Type new names directly (press Tab to jump to the next option). "
@@ -999,20 +1011,15 @@ class ControlReviewDialog(QDialog):
         self._group_name_edit = QLineEdit(group.label, self._body_container)
         grp_bar.addWidget(self._group_name_edit, stretch=1)
 
-        if num_groups > 1:
+        if num_sections > 1:
             up_btn = QPushButton("Move Group Up", self._body_container)
-            up_btn.setEnabled(ess_idx > 0)
-            up_btn.clicked.connect(lambda: self._move_current_group(-1))
+            up_btn.setEnabled(sec_idx > 0)
+            up_btn.clicked.connect(lambda: self._move_current_section(-1))
             down_btn = QPushButton("Move Group Down", self._body_container)
-            down_btn.setEnabled(ess_idx < num_groups - 1)
-            down_btn.clicked.connect(lambda: self._move_current_group(1))
+            down_btn.setEnabled(sec_idx < num_sections - 1)
+            down_btn.clicked.connect(lambda: self._move_current_section(1))
             grp_bar.addWidget(up_btn)
             grp_bar.addWidget(down_btn)
-
-        if group.kind == "toggle" and len(group.options) == 2:
-            inv_btn = QPushButton("Invert Toggle (Swap OFF/ON)", self._body_container)
-            inv_btn.clicked.connect(self._invert_current_toggle)
-            grp_bar.addWidget(inv_btn)
 
         self._body_layout.addLayout(grp_bar)
 
@@ -1020,7 +1027,7 @@ class ControlReviewDialog(QDialog):
         grid = QGridLayout()
         grid.setSpacing(12)
         cols = 3 if len(group.options) <= 6 else 4
-        for opt_idx, opt in enumerate(group.options):
+        for opt_idx, _opt in enumerate(group.options):
             card, line_edit = self._build_option_card(group, opt_idx)
             self._option_edits.append(line_edit)
             grid.addWidget(card, opt_idx // cols, opt_idx % cols)
@@ -1030,6 +1037,163 @@ class ControlReviewDialog(QDialog):
         if self._option_edits:
             self._option_edits[0].setFocus()
             self._option_edits[0].selectAll()
+
+    def _render_toggles_section_step(
+        self,
+        toggles: tuple[ControlGroup, ...],
+        sec_idx: int,
+        num_sections: int,
+    ) -> None:
+        self._step_header_label.setText(
+            f"Step {sec_idx + 1} of {num_sections}: On/Off Toggles "
+            f"({len(toggles)} toggle(s))"
+        )
+        self._step_hint_label.setText(
+            "Each row keeps a toggle's OFF (Default) and ON (Active) previews paired. "
+            "Rename toggles directly, swap OFF/ON per row, or move a pair Up/Down."
+        )
+
+        grp_bar = QHBoxLayout()
+        title_lbl = QLabel("Group: On/Off Toggles", self._body_container)
+        title_lbl.setStyleSheet("font-weight: 600;")
+        grp_bar.addWidget(title_lbl)
+        grp_bar.addStretch(1)
+
+        if num_sections > 1:
+            up_btn = QPushButton("Move Group Up", self._body_container)
+            up_btn.setEnabled(sec_idx > 0)
+            up_btn.clicked.connect(lambda: self._move_current_section(-1))
+            down_btn = QPushButton("Move Group Down", self._body_container)
+            down_btn.setEnabled(sec_idx < num_sections - 1)
+            down_btn.clicked.connect(lambda: self._move_current_section(1))
+            grp_bar.addWidget(up_btn)
+            grp_bar.addWidget(down_btn)
+
+        self._body_layout.addLayout(grp_bar)
+
+        rows_grid = QGridLayout()
+        rows_grid.setSpacing(12)
+        num_toggles = len(toggles)
+        for row_idx, toggle in enumerate(toggles):
+            row_card, name_edit = self._build_toggle_pair_row(
+                toggle, row_idx, num_toggles
+            )
+            self._toggle_row_edits.append((toggle.group_id, name_edit))
+            rows_grid.addWidget(row_card, row_idx, 0)
+        self._body_layout.addLayout(rows_grid)
+        self._body_layout.addStretch(1)
+
+        if self._toggle_row_edits:
+            self._toggle_row_edits[0][1].setFocus()
+            self._toggle_row_edits[0][1].selectAll()
+
+    def _build_toggle_pair_row(
+        self,
+        toggle: ControlGroup,
+        row_idx: int,
+        row_total: int,
+    ) -> tuple[QFrame, QLineEdit]:
+        row_card = QFrame(self._body_container)
+        row_card.setObjectName("reviewToggleRow")
+        row_card.setStyleSheet(
+            "QFrame#reviewToggleRow { background-color: #212329; "
+            "border: 1px solid #3a3d45; border-radius: 6px; }"
+        )
+        row_vbox = QVBoxLayout(row_card)
+        row_vbox.setContentsMargins(10, 10, 10, 10)
+        row_vbox.setSpacing(8)
+
+        ctrl_bar = QHBoxLayout()
+        idx_lbl = QLabel(f"Toggle #{row_idx + 1}:", row_card)
+        idx_lbl.setObjectName("reviewSlot")
+        idx_lbl.setStyleSheet(
+            "QLabel#reviewSlot { border: none; background: transparent; "
+            "color: #9aa4b4; font-size: 12px; font-weight: 600; }"
+        )
+        ctrl_bar.addWidget(idx_lbl)
+
+        on_opt = toggle.options[1]
+        name_edit = QLineEdit(on_opt.label, row_card)
+        name_edit.setPlaceholderText("Toggle name...")
+        ctrl_bar.addWidget(name_edit, stretch=1)
+
+        swap_btn = QPushButton("Swap OFF/ON", row_card)
+        swap_btn.setToolTip("Flip OFF and ON states for this toggle only")
+        swap_btn.clicked.connect(
+            lambda _chk=False, gid=toggle.group_id: self._invert_toggle_by_id(gid)
+        )
+        ctrl_bar.addWidget(swap_btn)
+
+        if row_total > 1:
+            up_btn = QPushButton("Up", row_card)
+            up_btn.setToolTip("Move this toggle pair up")
+            up_btn.setEnabled(row_idx > 0)
+            up_btn.clicked.connect(
+                lambda _chk=False, gid=toggle.group_id: self._move_toggle_row(gid, -1)
+            )
+            down_btn = QPushButton("Down", row_card)
+            down_btn.setToolTip("Move this toggle pair down")
+            down_btn.setEnabled(row_idx < row_total - 1)
+            down_btn.clicked.connect(
+                lambda _chk=False, gid=toggle.group_id: self._move_toggle_row(gid, 1)
+            )
+            ctrl_bar.addWidget(up_btn)
+            ctrl_bar.addWidget(down_btn)
+        row_vbox.addLayout(ctrl_bar)
+
+        pair_grid = QGridLayout()
+        pair_grid.setSpacing(10)
+        pair_grid.setColumnStretch(0, 1)
+        pair_grid.setColumnStretch(1, 1)
+        for col_idx in (0, 1):
+            opt = toggle.options[col_idx]
+            slot_card = QFrame(row_card)
+            slot_card.setObjectName("reviewCard")
+            slot_card.setStyleSheet(
+                "QFrame#reviewCard { background-color: #26282e; "
+                "border: 1px solid #3a3d45; border-radius: 6px; }"
+            )
+            sv = QVBoxLayout(slot_card)
+            sv.setContentsMargins(10, 8, 10, 8)
+            sv.setSpacing(6)
+
+            state_text = "OFF (Default)" if col_idx == 0 else "ON (Active)"
+            slot_lbl = QLabel(
+                f"{state_text} - {len(opt.support_variants)} variant(s)", slot_card
+            )
+            slot_lbl.setObjectName("reviewSlot")
+            slot_lbl.setStyleSheet(
+                "QLabel#reviewSlot { border: none; background: transparent; "
+                "color: #9aa4b4; font-size: 12px; }"
+            )
+            sv.addWidget(slot_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+
+            swatch = self._compositor.generate_option_swatch(
+                self._scene_idx,
+                toggle.group_id,
+                opt.option_id,
+                max_size=_REVIEW_PREVIEW_SIZE,
+            )
+            img_lbl = _ClickableThumbLabel(slot_card)
+            img_lbl.setObjectName("reviewThumb")
+            img_lbl.setFixedSize(_REVIEW_PREVIEW_SIZE, _REVIEW_PREVIEW_SIZE)
+            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            img_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+            img_lbl.setToolTip("Click to inspect a larger preview of this option")
+            img_lbl.setStyleSheet(
+                "QLabel#reviewThumb { border: none; background-color: #181a1f; }"
+            )
+            img_lbl.setPixmap(_rgba_to_pixmap(swatch))
+            img_lbl.clicked.connect(
+                lambda g_id=toggle.group_id, o_id=opt.option_id, lbl=f"{on_opt.label} ({state_text})": (
+                    self._show_option_zoom(g_id, o_id, lbl)
+                )
+            )
+            sv.addWidget(img_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+            pair_grid.addWidget(slot_card, 0, col_idx)
+
+        row_vbox.addLayout(pair_grid)
+        return row_card, name_edit
 
     def _build_option_card(
         self, group: ControlGroup, opt_idx: int
@@ -1045,12 +1209,9 @@ class ControlReviewDialog(QDialog):
         vbox.setContentsMargins(10, 10, 10, 10)
         vbox.setSpacing(6)
 
-        if group.kind == "toggle":
-            slot_text = "OFF (Default)" if opt_idx == 0 else "ON (Active)"
-        else:
-            slot_text = (
-                f"#{opt_idx + 1} (Default)" if opt_idx == 0 else f"#{opt_idx + 1}"
-            )
+        slot_text = (
+            f"#{opt_idx + 1} (Default)" if opt_idx == 0 else f"#{opt_idx + 1}"
+        )
         slot_lbl = QLabel(
             f"{slot_text} - {len(opt.support_variants)} variant(s)", card
         )
@@ -1089,32 +1250,27 @@ class ControlReviewDialog(QDialog):
         vbox.addWidget(name_edit)
 
         order_row = QHBoxLayout()
-        if group.kind == "toggle" and len(group.options) == 2:
-            swap_btn = QPushButton("Swap OFF/ON", card)
-            swap_btn.clicked.connect(self._invert_current_toggle)
-            order_row.addWidget(swap_btn)
-        else:
-            left_btn = QPushButton("<", card)
-            left_btn.setToolTip("Move option earlier")
-            left_btn.setEnabled(opt_idx > 0)
-            left_btn.clicked.connect(
-                lambda _chk=False, i=opt_idx: self._reorder_current_option(i, i - 1)
-            )
-            right_btn = QPushButton(">", card)
-            right_btn.setToolTip("Move option later")
-            right_btn.setEnabled(opt_idx < len(group.options) - 1)
-            right_btn.clicked.connect(
-                lambda _chk=False, i=opt_idx: self._reorder_current_option(i, i + 1)
-            )
-            def_btn = QPushButton("Default", card)
-            def_btn.setToolTip("Move option to slot #1 (Default)")
-            def_btn.setEnabled(opt_idx > 0)
-            def_btn.clicked.connect(
-                lambda _chk=False, i=opt_idx: self._promote_option_to_default(i)
-            )
-            order_row.addWidget(left_btn)
-            order_row.addWidget(right_btn)
-            order_row.addWidget(def_btn)
+        left_btn = QPushButton("<", card)
+        left_btn.setToolTip("Move option earlier")
+        left_btn.setEnabled(opt_idx > 0)
+        left_btn.clicked.connect(
+            lambda _chk=False, i=opt_idx: self._reorder_current_option(i, i - 1)
+        )
+        right_btn = QPushButton(">", card)
+        right_btn.setToolTip("Move option later")
+        right_btn.setEnabled(opt_idx < len(group.options) - 1)
+        right_btn.clicked.connect(
+            lambda _chk=False, i=opt_idx: self._reorder_current_option(i, i + 1)
+        )
+        def_btn = QPushButton("Default", card)
+        def_btn.setToolTip("Move option to slot #1 (Default)")
+        def_btn.setEnabled(opt_idx > 0)
+        def_btn.clicked.connect(
+            lambda _chk=False, i=opt_idx: self._promote_option_to_default(i)
+        )
+        order_row.addWidget(left_btn)
+        order_row.addWidget(right_btn)
+        order_row.addWidget(def_btn)
         vbox.addLayout(order_row)
         return card, name_edit
 
@@ -1151,12 +1307,45 @@ class ControlReviewDialog(QDialog):
         else:
             self._commit_active_group_edits()
 
+    def _active_radio_group_index(
+        self, essential: tuple[ControlGroup, ...]
+    ) -> int:
+        sections = group_essential_controls(essential)
+        if not (0 <= self._step_idx < len(sections)):
+            return -1
+        section = sections[self._step_idx]
+        if section.kind != "radio":
+            return -1
+        target_gid = section.groups[0].group_id
+        return next(
+            (i for i, g in enumerate(essential) if g.group_id == target_gid), -1
+        )
+
     def _commit_active_group_edits(self) -> None:
+        essential, dependent = self._compositor.ordered_controls(self._scene_idx)
+        if self._toggle_row_edits:
+            edit_map = {gid: ed.text().strip() for gid, ed in self._toggle_row_edits}
+            ess_list = list(essential)
+            changed = False
+            for idx, grp in enumerate(ess_list):
+                new_lbl = edit_map.get(grp.group_id, "")
+                if not new_lbl or len(grp.options) != 2:
+                    continue
+                if new_lbl != grp.options[1].label or new_lbl != grp.label:
+                    opts = (grp.options[0], replace(grp.options[1], label=new_lbl))
+                    ess_list[idx] = replace(grp, label=new_lbl, options=opts)
+                    changed = True
+            if changed:
+                self._compositor.update_scene_labels(
+                    self._scene_idx, tuple(ess_list) + dependent
+                )
+                self._modified = True
+            return
+
         if self._group_name_edit is None:
             return
-        essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx
-        if not (0 <= ess_idx < len(essential)):
+        ess_idx = self._active_radio_group_index(essential)
+        if ess_idx < 0:
             return
         group = essential[ess_idx]
         new_grp_label = self._group_name_edit.text().strip() or group.label
@@ -1181,8 +1370,8 @@ class ControlReviewDialog(QDialog):
     def _reorder_current_option(self, src_idx: int, dst_idx: int) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx
-        if not (0 <= ess_idx < len(essential)):
+        ess_idx = self._active_radio_group_index(essential)
+        if ess_idx < 0:
             return
         group = essential[ess_idx]
         n = len(group.options)
@@ -1201,8 +1390,8 @@ class ControlReviewDialog(QDialog):
     def _promote_option_to_default(self, src_idx: int) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx
-        if not (0 <= ess_idx < len(essential)):
+        ess_idx = self._active_radio_group_index(essential)
+        if ess_idx < 0:
             return
         group = essential[ess_idx]
         n = len(group.options)
@@ -1217,37 +1406,43 @@ class ControlReviewDialog(QDialog):
         self._modified = True
         self._render_current_step()
 
-    def _invert_current_toggle(self) -> None:
+    def _invert_toggle_by_id(self, group_id: str) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx
-        if not (0 <= ess_idx < len(essential)):
-            return
-        group = essential[ess_idx]
-        if len(group.options) != 2:
-            return
         ess_list = list(essential)
-        ess_list[ess_idx] = reorder_control_options(group, [1, 0])
+        for idx, grp in enumerate(ess_list):
+            if grp.group_id == group_id and len(grp.options) == 2:
+                ess_list[idx] = invert_toggle_group(grp)
+                self._compositor.update_scene_labels(
+                    self._scene_idx, tuple(ess_list) + dependent
+                )
+                self._modified = True
+                self._render_current_step()
+                return
+
+    def _move_toggle_row(self, group_id: str, delta: int) -> None:
+        self._commit_active_group_edits()
+        essential, dependent = self._compositor.ordered_controls(self._scene_idx)
+        reordered = move_toggle_within_section(essential, group_id, delta)
+        if reordered == essential:
+            return
         self._compositor.update_scene_labels(
-            self._scene_idx, tuple(ess_list) + dependent
+            self._scene_idx, reordered + dependent
         )
         self._modified = True
         self._render_current_step()
 
-    def _move_current_group(self, delta: int) -> None:
+    def _move_current_section(self, delta: int) -> None:
         self._commit_active_group_edits()
         essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        ess_idx = self._step_idx
-        target = ess_idx + delta
-        if not (0 <= ess_idx < len(essential) and 0 <= target < len(essential)):
+        reordered = move_control_section(essential, self._step_idx, delta)
+        if reordered == essential:
             return
-        ess_list = list(essential)
-        ess_list[ess_idx], ess_list[target] = ess_list[target], ess_list[ess_idx]
         self._compositor.update_scene_labels(
-            self._scene_idx, tuple(ess_list) + dependent
+            self._scene_idx, reordered + dependent
         )
         self._modified = True
-        self._step_idx = target
+        self._step_idx += delta
         self._render_current_step()
 
     def _on_back(self) -> None:
@@ -1266,7 +1461,8 @@ class ControlReviewDialog(QDialog):
         if rev_pos > 0:
             prev_scene = self._reviewable_scenes[rev_pos - 1]
             prev_ess, _ = self._compositor.ordered_controls(prev_scene)
-            self._load_scene(prev_scene, step_idx=max(0, len(prev_ess) - 1))
+            prev_sections = group_essential_controls(prev_ess)
+            self._load_scene(prev_scene, step_idx=max(0, len(prev_sections) - 1))
             return
         if self._has_scene_names_page():
             self._load_scene_names_page(focus_scene_idx=self._scene_idx)
@@ -1281,7 +1477,8 @@ class ControlReviewDialog(QDialog):
             return
 
         essential, _ = self._compositor.ordered_controls(self._scene_idx)
-        if self._step_idx + 1 < len(essential):
+        sections = group_essential_controls(essential)
+        if self._step_idx + 1 < len(sections):
             self._step_idx += 1
             self._render_current_step()
             return
