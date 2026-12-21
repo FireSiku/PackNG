@@ -43,12 +43,14 @@ from packng.models import (
     PackProgress,
     PackStats,
     ProgressMonitor,
+    infer_default_variant_index,
     reorder_control_options,
 )
 from packng.viewer.compositor import ArchiveCompositor
 
 _REVIEW_PREVIEW_SIZE: int = 160
 _REVIEW_ZOOM_SIZE: int = 480
+_SCENE_NAMES_PAGE: int = -1
 
 
 def _rgba_to_pixmap(rgba: np.ndarray) -> QPixmap:
@@ -614,10 +616,11 @@ class _ClickableThumbLabel(QLabel):
 
 
 class ControlReviewDialog(QDialog):
-    """Wizard dialog for renaming and reordering scene control groups.
+    """Wizard dialog for renaming scenes and renaming/reordering scene control groups.
 
-    Displays one interactive control group at a time with large 160px previews,
-    Tab-friendly inline rename boxes, and option/group reordering controls.
+    For multi-scene archives (or archives without inferred groups), provides a
+    single Scene Names page displaying image previews and inline rename inputs
+    for every scene, while filtering 0-group scenes out of control-group review.
     """
 
     def __init__(
@@ -641,26 +644,34 @@ class ControlReviewDialog(QDialog):
         self._scene_idx: int = max(
             0, min(initial_scene_idx, compositor.scene_count() - 1)
         )
-        # step_idx indexes essential groups 0..K-1 of the active scene.
+        self._reviewable_scenes: list[int] = [
+            idx
+            for idx in range(compositor.scene_count())
+            if compositor.ordered_controls(idx)[0]
+        ]
+        # step_idx indexes essential groups 0..K-1 of the active reviewable scene.
         self._step_idx: int = 0
+        self._on_scene_names_page: bool = False
+        self._focus_scene_idx: int | None = None
         self._modified: bool = False
         self._group_name_edit: QLineEdit | None = None
         self._option_edits: list[QLineEdit] = []
+        self._scene_name_edits: list[tuple[int, QLineEdit]] = []
         self._syncing: bool = False
 
         layout = QVBoxLayout(self)
 
-        # Header: scene picker + scene name + step counter
+        # Header: page/scene picker + inline scene name (for single-scene review)
         header = QHBoxLayout()
         header.addWidget(QLabel("Scene:", self))
         self._scene_combo = QComboBox(self)
-        self._populate_scene_combo()
-        self._scene_combo.currentIndexChanged.connect(self._on_scene_changed)
+        self._scene_combo.currentIndexChanged.connect(self._on_scene_combo_changed)
         header.addWidget(self._scene_combo, stretch=1)
 
-        header.addWidget(QLabel("Scene Label:", self))
+        self._scene_label_caption = QLabel("Scene Label:", self)
         self._scene_label_edit = QLineEdit(self)
         self._scene_label_edit.textEdited.connect(self._on_scene_label_edited)
+        header.addWidget(self._scene_label_caption)
         header.addWidget(self._scene_label_edit, stretch=1)
         layout.addLayout(header)
 
@@ -702,7 +713,15 @@ class ControlReviewDialog(QDialog):
         footer.addWidget(self._cancel_btn)
         layout.addLayout(footer)
 
-        self._load_scene(self._scene_idx)
+        self._populate_scene_combo()
+        open_on_names = (
+            self._scene_idx not in self._reviewable_scenes
+            or (self._has_scene_names_page() and self._scene_idx == 0)
+        )
+        if open_on_names:
+            self._load_scene_names_page(focus_scene_idx=self._scene_idx)
+        else:
+            self._load_scene(self._scene_idx)
 
     @property
     def modified(self) -> bool:
@@ -719,36 +738,78 @@ class ControlReviewDialog(QDialog):
         """Return active essential group index inside the current scene."""
         return self._step_idx
 
+    @property
+    def on_scene_names_page(self) -> bool:
+        """Return True when the wizard is showing the all-scenes naming overview."""
+        return self._on_scene_names_page
+
+    def _has_scene_names_page(self) -> bool:
+        return (
+            self._compositor.scene_count() > 1 or len(self._reviewable_scenes) == 0
+        )
+
     def _populate_scene_combo(self) -> None:
         self._syncing = True
         self._scene_combo.clear()
-        for idx, sc in enumerate(self._compositor.manifest.scenes):
+        if self._has_scene_names_page():
+            total = self._compositor.scene_count()
+            self._scene_combo.addItem(
+                f"Scene Names (All {total} scene(s))",
+                _SCENE_NAMES_PAGE,
+            )
+        for idx in self._reviewable_scenes:
+            sc = self._compositor.get_scene(idx)
             ess, _ = self._compositor.ordered_controls(idx)
             self._scene_combo.addItem(
                 f"{idx + 1}. {sc.label} ({len(sc.variants)} vars, {len(ess)} groups)",
                 idx,
             )
-        self._scene_combo.setCurrentIndex(self._scene_idx)
+        target_data = _SCENE_NAMES_PAGE if self._on_scene_names_page else self._scene_idx
+        combo_idx = self._scene_combo.findData(target_data)
+        if combo_idx >= 0:
+            self._scene_combo.setCurrentIndex(combo_idx)
         self._syncing = False
 
-    def _load_scene(self, scene_idx: int) -> None:
-        self._scene_idx = scene_idx
+    def _load_scene_names_page(self, focus_scene_idx: int | None = None) -> None:
+        self._on_scene_names_page = True
         self._step_idx = 0
+        self._focus_scene_idx = focus_scene_idx
+        self._syncing = True
+        combo_idx = self._scene_combo.findData(_SCENE_NAMES_PAGE)
+        if combo_idx >= 0:
+            self._scene_combo.setCurrentIndex(combo_idx)
+        self._scene_label_caption.setVisible(False)
+        self._scene_label_edit.setVisible(False)
+        self._syncing = False
+        self._render_current_step()
+
+    def _load_scene(self, scene_idx: int, step_idx: int = 0) -> None:
+        self._on_scene_names_page = False
+        self._scene_idx = scene_idx
+        self._step_idx = step_idx
         scene = self._compositor.get_scene(scene_idx)
         self._syncing = True
-        self._scene_combo.setCurrentIndex(scene_idx)
+        combo_idx = self._scene_combo.findData(scene_idx)
+        if combo_idx >= 0:
+            self._scene_combo.setCurrentIndex(combo_idx)
+        self._scene_label_caption.setVisible(True)
+        self._scene_label_edit.setVisible(True)
         self._scene_label_edit.setText(scene.label)
         self._syncing = False
         self._render_current_step()
 
-    def _on_scene_changed(self, idx: int) -> None:
-        if self._syncing or idx < 0:
+    def _on_scene_combo_changed(self, combo_idx: int) -> None:
+        if self._syncing or combo_idx < 0:
             return
-        self._commit_active_group_edits()
-        self._load_scene(idx)
+        self._commit_active_edits()
+        target = self._scene_combo.itemData(combo_idx)
+        if target == _SCENE_NAMES_PAGE:
+            self._load_scene_names_page()
+        elif isinstance(target, int):
+            self._load_scene(target)
 
     def _on_scene_label_edited(self, text: str) -> None:
-        if self._syncing:
+        if self._syncing or self._on_scene_names_page:
             return
         cleaned = text.strip()
         if not cleaned:
@@ -764,6 +825,7 @@ class ControlReviewDialog(QDialog):
     def _clear_body(self) -> None:
         self._group_name_edit = None
         self._option_edits = []
+        self._scene_name_edits = []
         while self._body_layout.count():
             item = self._body_layout.takeAt(0)
             widget = item.widget()
@@ -787,29 +849,35 @@ class ControlReviewDialog(QDialog):
 
     def _render_current_step(self) -> None:
         self._clear_body()
-        essential, _ = self._compositor.ordered_controls(self._scene_idx)
-        has_next_scene = self._scene_idx + 1 < self._compositor.scene_count()
-
-        if not essential:
-            scene = self._compositor.get_scene(self._scene_idx)
-            self._step_idx = 0
-            self._step_header_label.setText(f"{scene.label}: No Control Groups")
-            self._step_hint_label.setText(
-                "This scene has no inferred toggle or radio groups. You can still "
-                "rename the scene above or switch to another scene."
-            )
-            self._body_layout.addStretch(1)
+        if self._on_scene_names_page:
+            self._render_scene_names_page()
             self._back_btn.setEnabled(False)
             self._next_btn.setText(
-                "Next Scene >" if has_next_scene else "Finish && Save"
+                "Review Controls >" if self._reviewable_scenes else "Finish && Save"
             )
+            return
+
+        essential, _ = self._compositor.ordered_controls(self._scene_idx)
+        if not essential:
+            self._load_scene_names_page(focus_scene_idx=self._scene_idx)
             return
 
         self._step_idx = max(0, min(self._step_idx, len(essential) - 1))
         group = essential[self._step_idx]
         self._render_group_step(group, self._step_idx, len(essential))
 
-        self._back_btn.setEnabled(self._step_idx > 0)
+        rev_pos = (
+            self._reviewable_scenes.index(self._scene_idx)
+            if self._scene_idx in self._reviewable_scenes
+            else -1
+        )
+        has_prev = (
+            self._step_idx > 0
+            or rev_pos > 0
+            or self._has_scene_names_page()
+        )
+        has_next_scene = rev_pos >= 0 and rev_pos + 1 < len(self._reviewable_scenes)
+        self._back_btn.setEnabled(has_prev)
         is_last_step = self._step_idx >= len(essential) - 1
         if is_last_step and has_next_scene:
             self._next_btn.setText("Next Scene >")
@@ -817,6 +885,100 @@ class ControlReviewDialog(QDialog):
             self._next_btn.setText("Finish && Save")
         else:
             self._next_btn.setText("Next Group >")
+
+    def _render_scene_names_page(self) -> None:
+        total = self._compositor.scene_count()
+        self._step_header_label.setText(f"Scene Names ({total} scene(s))")
+        if self._reviewable_scenes:
+            self._step_hint_label.setText(
+                "Rename scenes directly (press Tab to jump to the next scene) or "
+                "click any preview to zoom. Scenes without control groups are "
+                "renamed here and skipped during control review."
+            )
+        else:
+            self._step_hint_label.setText(
+                "No inferred control groups were found in this archive. Rename "
+                "scenes below or click any preview to zoom."
+            )
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        cols = 3 if total <= 6 else 4
+        focus_edit: QLineEdit | None = None
+        for idx in range(total):
+            card, line_edit = self._build_scene_name_card(idx)
+            self._scene_name_edits.append((idx, line_edit))
+            grid.addWidget(card, idx // cols, idx % cols)
+            if idx == self._focus_scene_idx:
+                focus_edit = line_edit
+        self._body_layout.addLayout(grid)
+        self._body_layout.addStretch(1)
+
+        target_edit = focus_edit or (
+            self._scene_name_edits[0][1] if self._scene_name_edits else None
+        )
+        if target_edit is not None:
+            target_edit.setFocus()
+            target_edit.selectAll()
+
+    def _build_scene_name_card(self, scene_idx: int) -> tuple[QFrame, QLineEdit]:
+        scene = self._compositor.get_scene(scene_idx)
+        ess, _ = self._compositor.ordered_controls(scene_idx)
+        card = QFrame(self._body_container)
+        card.setObjectName("reviewCard")
+        card.setStyleSheet(
+            "QFrame#reviewCard { background-color: #26282e; border: 1px solid #3a3d45; "
+            "border-radius: 6px; }"
+        )
+        vbox = QVBoxLayout(card)
+        vbox.setContentsMargins(10, 10, 10, 10)
+        vbox.setSpacing(6)
+
+        slot_lbl = QLabel(
+            f"Scene {scene_idx + 1} - {len(scene.variants)} var(s), {len(ess)} group(s)",
+            card,
+        )
+        slot_lbl.setObjectName("reviewSlot")
+        slot_lbl.setStyleSheet(
+            "QLabel#reviewSlot { border: none; background: transparent; "
+            "color: #9aa4b4; font-size: 12px; }"
+        )
+        vbox.addWidget(slot_lbl)
+
+        default_v_idx = infer_default_variant_index(scene.controls, len(scene.variants))
+        if default_v_idx is None:
+            default_v_idx = 0
+        thumb_arr = self._compositor.generate_variant_thumbnail(
+            scene_idx, default_v_idx, max_size=_REVIEW_PREVIEW_SIZE
+        )
+        img_lbl = _ClickableThumbLabel(card)
+        img_lbl.setObjectName("reviewThumb")
+        img_lbl.setFixedSize(_REVIEW_PREVIEW_SIZE, _REVIEW_PREVIEW_SIZE)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        img_lbl.setToolTip("Click to inspect a larger preview of this scene")
+        img_lbl.setStyleSheet(
+            "QLabel#reviewThumb { border: none; background-color: #181a1f; }"
+        )
+        img_lbl.setPixmap(_rgba_to_pixmap(thumb_arr))
+        img_lbl.clicked.connect(
+            lambda s_idx=scene_idx, v_idx=default_v_idx, lbl=scene.label: (
+                self._show_scene_zoom(s_idx, v_idx, lbl)
+            )
+        )
+        vbox.addWidget(img_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        name_edit = QLineEdit(scene.label, card)
+        name_edit.setPlaceholderText("Scene name...")
+        vbox.addWidget(name_edit)
+        return card, name_edit
+
+    def _show_scene_zoom(self, scene_idx: int, variant_idx: int, label: str) -> None:
+        zoom_rgba = self._compositor.generate_variant_thumbnail(
+            scene_idx, variant_idx, max_size=_REVIEW_ZOOM_SIZE
+        )
+        dlg = _ZoomPreviewDialog(f"Preview: {label}", zoom_rgba, self)
+        dlg.exec()
 
     def _render_group_step(
         self, group: ControlGroup, ess_idx: int, num_groups: int
@@ -965,6 +1127,30 @@ class ControlReviewDialog(QDialog):
         dlg = _ZoomPreviewDialog(f"Preview: {label}", zoom_rgba, self)
         dlg.exec()
 
+    def _commit_scene_name_edits(self) -> None:
+        if not self._scene_name_edits:
+            return
+        any_changed = False
+        for scene_idx, edit in self._scene_name_edits:
+            cleaned = edit.text().strip()
+            if not cleaned:
+                continue
+            scene = self._compositor.get_scene(scene_idx)
+            if cleaned != scene.label:
+                self._compositor.update_scene_labels(
+                    scene_idx, scene.controls, new_scene_label=cleaned
+                )
+                any_changed = True
+        if any_changed:
+            self._modified = True
+            self._populate_scene_combo()
+
+    def _commit_active_edits(self) -> None:
+        if self._on_scene_names_page:
+            self._commit_scene_name_edits()
+        else:
+            self._commit_active_group_edits()
+
     def _commit_active_group_edits(self) -> None:
         if self._group_name_edit is None:
             return
@@ -1065,25 +1251,52 @@ class ControlReviewDialog(QDialog):
         self._render_current_step()
 
     def _on_back(self) -> None:
-        self._commit_active_group_edits()
+        self._commit_active_edits()
+        if self._on_scene_names_page:
+            return
         if self._step_idx > 0:
             self._step_idx -= 1
             self._render_current_step()
+            return
+        rev_pos = (
+            self._reviewable_scenes.index(self._scene_idx)
+            if self._scene_idx in self._reviewable_scenes
+            else -1
+        )
+        if rev_pos > 0:
+            prev_scene = self._reviewable_scenes[rev_pos - 1]
+            prev_ess, _ = self._compositor.ordered_controls(prev_scene)
+            self._load_scene(prev_scene, step_idx=max(0, len(prev_ess) - 1))
+            return
+        if self._has_scene_names_page():
+            self._load_scene_names_page(focus_scene_idx=self._scene_idx)
 
     def _on_next(self) -> None:
-        self._commit_active_group_edits()
+        self._commit_active_edits()
+        if self._on_scene_names_page:
+            if self._reviewable_scenes:
+                self._load_scene(self._reviewable_scenes[0])
+            else:
+                self.accept()
+            return
+
         essential, _ = self._compositor.ordered_controls(self._scene_idx)
         if self._step_idx + 1 < len(essential):
             self._step_idx += 1
             self._render_current_step()
             return
-        if self._scene_idx + 1 < self._compositor.scene_count():
-            self._load_scene(self._scene_idx + 1)
+        rev_pos = (
+            self._reviewable_scenes.index(self._scene_idx)
+            if self._scene_idx in self._reviewable_scenes
+            else -1
+        )
+        if rev_pos >= 0 and rev_pos + 1 < len(self._reviewable_scenes):
+            self._load_scene(self._reviewable_scenes[rev_pos + 1])
             return
         self.accept()
 
     def _on_save_and_close(self) -> None:
-        self._commit_active_group_edits()
+        self._commit_active_edits()
         self.accept()
 
     def _on_discard_and_close(self) -> None:

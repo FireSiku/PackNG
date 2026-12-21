@@ -341,6 +341,85 @@ def test_review_preview_tooltips_are_explicitly_styled_and_scoped(
             dlg.close()
 
 
+def test_control_review_scene_names_page_and_zero_group_filtering(
+    outputs_root: Path,
+) -> None:
+    """Multi-scene wizard shows one Scene Names page with previews and filters 0-group scenes."""
+    import numpy as np
+    from PIL import Image
+    from PySide6.QtWidgets import QLabel
+
+    _ensure_qapp()
+    src_dir = outputs_root / "ds_review_scene_names"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(777)
+
+    # Scene A (single image, 0 groups)
+    solo = rng.integers(0, 256, size=(80, 96, 3), dtype=np.uint8)
+    Image.fromarray(solo, mode="RGB").save(src_dir / "solo_frame.png")
+
+    # Scene B (4 combinatorial variants, >= 1 control group)
+    base_b = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+    for v_idx in range(4):
+        frame = base_b.copy()
+        if v_idx & 1:
+            frame[8:28, 8:28] = (220, 20, 20)
+        if v_idx & 2:
+            frame[56:80, 56:80] = (20, 20, 220)
+        Image.fromarray(frame, mode="RGB").save(src_dir / f"combo_v{v_idx}.png")
+
+    arc_path = outputs_root / "review_scene_names.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        comp = ArchiveCompositor(arc, composite_cache_mb=32)
+        assert comp.scene_count() == 2
+        reviewable = [
+            i for i in range(comp.scene_count()) if comp.ordered_controls(i)[0]
+        ]
+        zero_grp = [
+            i for i in range(comp.scene_count()) if not comp.ordered_controls(i)[0]
+        ]
+        assert len(reviewable) == 1
+        assert len(zero_grp) == 1
+
+        dlg = ControlReviewDialog(comp, initial_scene_idx=0)
+        try:
+            # Multi-scene archive opens on the single Scene Names overview page
+            assert dlg.on_scene_names_page is True
+            assert len(dlg._scene_name_edits) == 2
+            thumbs = dlg.findChildren(QLabel, "reviewThumb")
+            assert len(thumbs) == 2
+
+            # Dropdown includes Scene Names + ONLY scenes that have control groups
+            combo_datas = [
+                dlg._scene_combo.itemData(i) for i in range(dlg._scene_combo.count())
+            ]
+            assert combo_datas == [-1, reviewable[0]]
+            assert zero_grp[0] not in combo_datas
+
+            # Rename both scenes on the Scene Names page and click Next >
+            for sc_idx, edit in dlg._scene_name_edits:
+                edit.setText(f"Renamed Scene {sc_idx}")
+            dlg._on_next()
+
+            assert dlg.on_scene_names_page is False
+            assert dlg.current_scene_index == reviewable[0]
+            assert dlg.modified is True
+            assert comp.get_scene(zero_grp[0]).label == f"Renamed Scene {zero_grp[0]}"
+            assert comp.get_scene(reviewable[0]).label == f"Renamed Scene {reviewable[0]}"
+
+            # Clicking Back from group 0 of the first reviewable scene returns to Scene Names
+            dlg._on_back()
+            assert dlg.on_scene_names_page is True
+        finally:
+            dlg.close()
+
+
 def test_viewer_window_exposes_pack_actions_and_accepts_folder_drag(
     combinatorial_dataset: Path, outputs_root: Path
 ) -> None:
