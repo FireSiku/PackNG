@@ -698,12 +698,11 @@ def reorder_control_options(
 
     old_opts = group.options
     reordered = [old_opts[idx] for idx in new_order]
-    had_generic_default = group.kind == "radio" and old_opts[0].label == "Default"
 
     updated: list[TraitOption] = []
     for new_pos, opt in enumerate(reordered):
         label = opt.label
-        if group.kind == "radio" and had_generic_default:
+        if group.kind == "radio":
             if new_pos == 0 and _GENERIC_OPTION_RE.match(label):
                 label = "Default"
             elif new_pos > 0 and (
