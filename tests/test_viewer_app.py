@@ -739,3 +739,124 @@ def test_multi_scene_with_toggles_shows_scenes_minimap_alongside_toggles(
         assert win._minimap_list.count() == 2
     finally:
         win.close()
+
+
+def test_viewer_retains_preferred_toggles_across_incompatible_higher_options(
+    outputs_root: Path,
+) -> None:
+    """Temporarily visiting an option that disables lower toggles restores preferences upon return."""
+    import numpy as np
+    from PIL import Image
+
+    _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_sticky_toggles"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(31415)
+    base = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+
+    # G1 in {0, 1, 2}, G2 in {0, 1, 2}, Toggle T in {0 (OFF), 1 (ON)}
+    # Constraints:
+    # - G1=1 does NOT support T=0 (only T=1) and does NOT support G2=1
+    # - G1=2 does NOT support G2=2
+    combos = [
+        (g1, g2, t)
+        for g1 in range(3)
+        for g2 in range(3)
+        for t in range(2)
+        if not (g1 == 1 and (t == 0 or g2 == 1))
+        and not (g1 == 2 and g2 == 2)
+    ]
+    for g1, g2, t in combos:
+        frame = base.copy()
+        if g1 == 1:
+            frame[4:28, 4:44] = (210, 40, 40)
+        elif g1 == 2:
+            frame[4:28, 4:44] = (40, 210, 40)
+        if g2 == 1:
+            frame[36:60, 4:44] = (40, 40, 220)
+        elif g2 == 2:
+            frame[36:60, 4:44] = (220, 200, 40)
+        if t == 1:
+            frame[68:90, 56:90] = (220, 40, 220)
+        Image.fromarray(frame, mode="RGB").save(
+            src_dir / f"s_g1_{g1}_g2_{g2}_t_{t}.png"
+        )
+
+    arc_path = outputs_root / "viewer_sticky_toggles.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        assert win._compositor is not None
+        ess, _ = win._compositor.ordered_controls(0)
+        radios = [c for c in ess if c.kind == "radio"]
+        toggles = [c for c in ess if c.kind == "toggle"]
+        assert len(radios) == 2
+        assert len(toggles) == 1
+        scene = win._compositor.get_scene(0)
+
+        # Identify G1 (the radio with an option whose variants are all t=1), G2, and T
+        def _opt_for_tag(ctrl: object, tag: str) -> str:
+            for opt in ctrl.options:  # type: ignore[attr-defined]
+                if all(tag in scene.variants[v].relative_path for v in opt.support_variants):
+                    return opt.option_id
+            raise AssertionError(f"No option matching {tag}")
+
+        g1_ctrl = next(
+            c
+            for c in radios
+            if any(
+                all("_g1_1_" in scene.variants[v].relative_path for v in o.support_variants)
+                for o in c.options
+            )
+        )
+        g2_ctrl = next(c for c in radios if c.group_id != g1_ctrl.group_id)
+        t_ctrl = toggles[0]
+
+        # Ensure top-down order is G1 -> G2 -> T
+        win._compositor.update_scene_labels(0, (g1_ctrl, g2_ctrl, t_ctrl))
+        win._rebuild_controls_panel()
+
+        g1_0 = _opt_for_tag(g1_ctrl, "_g1_0_")
+        g1_1 = _opt_for_tag(g1_ctrl, "_g1_1_")
+        g1_2 = _opt_for_tag(g1_ctrl, "_g1_2_")
+        g2_0 = _opt_for_tag(g2_ctrl, "_g2_0_")
+        g2_1 = _opt_for_tag(g2_ctrl, "_g2_1_")
+        t_off = _opt_for_tag(t_ctrl, "_t_0.")
+        t_on = _opt_for_tag(t_ctrl, "_t_1.")
+
+        # User sets G1=2, G2=1, T=OFF
+        win._on_radio_clicked(g1_ctrl.group_id, g1_2)
+        win._on_radio_clicked(g2_ctrl.group_id, g2_1)
+        win._on_radio_clicked(t_ctrl.group_id, t_off)
+        assert win._selections[g2_ctrl.group_id] == g2_1
+        assert win._selections[t_ctrl.group_id] == t_off
+
+        # Move to G1=0 -> keeps G2=1 and T=OFF
+        win._on_radio_clicked(g1_ctrl.group_id, g1_0)
+        assert win._selections[g2_ctrl.group_id] == g2_1
+        assert win._selections[t_ctrl.group_id] == t_off
+
+        # Move to G1=1 -> temporarily forces G2 away from g2_1 and forces T=ON
+        win._on_radio_clicked(g1_ctrl.group_id, g1_1)
+        assert win._selections[g2_ctrl.group_id] != g2_1
+        assert win._selections[t_ctrl.group_id] == t_on
+
+        # Move to G1=2 -> BOTH G2=1 and T=OFF automatically restore!
+        win._on_radio_clicked(g1_ctrl.group_id, g1_2)
+        assert win._selections[g2_ctrl.group_id] == g2_1
+        assert win._selections[t_ctrl.group_id] == t_off
+
+        # Visit G1=1 again, explicitly change G2 to g2_0, then move to G1=0:
+        # G2 keeps the newly clicked g2_0 while T still restores to T=OFF!
+        win._on_radio_clicked(g1_ctrl.group_id, g1_1)
+        win._on_radio_clicked(g2_ctrl.group_id, g2_0)
+        win._on_radio_clicked(g1_ctrl.group_id, g1_0)
+        assert win._selections[g2_ctrl.group_id] == g2_0
+        assert win._selections[t_ctrl.group_id] == t_off
+    finally:
+        win.close()

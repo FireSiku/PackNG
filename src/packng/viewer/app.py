@@ -1175,6 +1175,7 @@ class PackngViewerWindow(QMainWindow):
         self._last_result: CompositeResult | None = None
         self._last_state: _DisplayedState | None = None
         self._selections: dict[str, str] = {}
+        self._preferred_selections: dict[str, str] = {}
         self._dirty_labels: bool = False
         self._syncing_ui: bool = False
 
@@ -1418,6 +1419,7 @@ class PackngViewerWindow(QMainWindow):
         self._layers_list_dirty = False
         self._pending_active_layer_ids = ()
         self._variant_row_map = {}
+        self._preferred_selections = {}
         self._dirty_labels = False
         self._save_labels_btn.setEnabled(False)
         self._review_labels_btn.setEnabled(True)
@@ -2211,6 +2213,7 @@ class PackngViewerWindow(QMainWindow):
         self._selections = self._compositor.selections_for_variant(
             self._scene_idx, variant_idx
         )
+        self._preferred_selections = dict(self._selections)
         cache_key = (self._scene_idx, variant.layer_ids)
         if self._canvas.display_cached_pixmap(cache_key, reset_fit=reset_fit):
             self._last_result = None
@@ -2579,10 +2582,10 @@ class PackngViewerWindow(QMainWindow):
     def _on_radio_clicked(self, group_id: str, option_id: str) -> None:
         if self._syncing_ui or self._compositor is None:
             return
-        self._selections[group_id] = option_id
+        self._preferred_selections[group_id] = option_id
         res = self._compositor.resolve_selection(
             self._scene_idx,
-            self._selections,
+            self._preferred_selections,
             lock_to_originals=self._act_lock_originals.isChecked(),
             pinned_group_id=group_id,
         )
@@ -2639,15 +2642,19 @@ class PackngViewerWindow(QMainWindow):
             return
         if checked:
             comp, res = self._compositor.render_selection(
-                self._scene_idx, self._selections, lock_to_originals=True
+                self._scene_idx,
+                self._preferred_selections,
+                lock_to_originals=True,
             )
             self._selections = dict(res.effective_selections)
             self._variant_idx = res.matched_variant_index
             self._apply_composite_result(
                 comp, reset_fit=False, available=res.available_options
             )
-        elif self._last_state is not None:
-            self._sync_ui_for_state(self._last_state)
+        else:
+            self._preferred_selections = dict(self._selections)
+            if self._last_state is not None:
+                self._sync_ui_for_state(self._last_state)
 
     def _on_png_export_level_changed(self, level: int) -> None:
         self._png_export_level = level
@@ -2820,6 +2827,12 @@ class PackngViewerWindow(QMainWindow):
             elif group_id in self._selections:
                 self._selections[group_id] = (
                     "O01" if self._selections[group_id] == "O00" else "O00"
+                )
+            if group_id in self._preferred_selections:
+                self._preferred_selections[group_id] = (
+                    "O01"
+                    if self._preferred_selections[group_id] == "O00"
+                    else "O00"
                 )
             self._mark_labels_dirty()
             self._rebuild_controls_panel()
