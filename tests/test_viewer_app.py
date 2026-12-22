@@ -547,19 +547,13 @@ def test_viewer_sidebar_groups_all_toggles_into_single_on_off_box(
         assert len(toggle_boxes) == 1
         assert toggle_boxes[0].title() == "On/Off Toggles"
 
-        # Moving the second toggle up inside On/Off Toggles reorders only the toggles
-        toggles_before = [
-            g.group_id
-            for g in win._compositor.ordered_controls(0)[0]
-            if g.kind == "toggle"
-        ]
-        win._on_move_toggle(toggles_before[1], -1)
-        toggles_after = [
-            g.group_id
-            for g in win._compositor.ordered_controls(0)[0]
-            if g.kind == "toggle"
-        ]
-        assert toggles_after == [toggles_before[1], toggles_before[0]]
+        # Sidebar toggle rows omit Inv and ^ / v buttons (kept in Review Labels)
+        from PySide6.QtWidgets import QPushButton
+
+        sidebar_btn_texts = {
+            btn.text() for btn in toggle_boxes[0].findChildren(QPushButton)
+        }
+        assert sidebar_btn_texts.isdisjoint({"Inv", "^", "v"})
 
         # Moving the On/Off Toggles section up moves both toggles ahead of the radio group
         win._on_move_section(1, -1)

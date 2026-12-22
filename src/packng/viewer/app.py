@@ -90,9 +90,7 @@ from packng.models import (
     VariantSpec,
     group_essential_controls,
     infer_default_variant_index,
-    invert_toggle_group,
     move_control_section,
-    move_toggle_within_section,
 )
 from packng.platform_assoc import (
     is_association_supported,
@@ -1936,8 +1934,7 @@ class PackngViewerWindow(QMainWindow):
             hdr_row.addStretch(1)
             box_layout.addLayout(hdr_row)
 
-        num_toggles = len(toggles)
-        for t_idx, ctrl in enumerate(toggles):
+        for ctrl in toggles:
             on_opt = ctrl.options[1]
             chk = _ElidingCheckBox(on_opt.label, box)
             chk.setObjectName("traitOption")
@@ -1949,67 +1946,13 @@ class PackngViewerWindow(QMainWindow):
                     gid, c, state == Qt.CheckState.Checked.value
                 )
             )
-            row = self._build_toggle_row(
-                box, chk, ctrl, t_idx, num_toggles
+            row = self._build_option_row(
+                box, chk, ctrl.group_id, on_opt.option_id, allow_edit=True
             )
             box_layout.addLayout(row)
             self._toggle_widgets[ctrl.group_id] = chk
 
         return box
-
-    def _build_toggle_row(
-        self,
-        parent: QWidget,
-        checkbox: _ElidingCheckBox,
-        ctrl: ControlGroup,
-        toggle_idx: int,
-        toggle_total: int,
-    ) -> QHBoxLayout:
-        on_opt_id = ctrl.options[1].option_id
-        row = self._build_option_row(
-            parent, checkbox, ctrl.group_id, on_opt_id, allow_edit=True
-        )
-        action_col = QVBoxLayout()
-        action_col.setContentsMargins(0, 0, 0, 0)
-        action_col.setSpacing(2)
-
-        inv_btn = QPushButton("Inv", parent)
-        inv_btn.setObjectName("editOptBtn")
-        inv_btn.setFixedWidth(44)
-        inv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        inv_btn.setToolTip("Flip which state is Unchecked (OFF) vs Checked (ON).")
-        inv_btn.clicked.connect(
-            lambda _c=False, gid=ctrl.group_id: self._on_invert_toggle(gid)
-        )
-        action_col.addWidget(inv_btn)
-        action_col.addStretch(1)
-
-        if toggle_total > 1:
-            move_row = QHBoxLayout()
-            move_row.setContentsMargins(0, 0, 0, 0)
-            move_row.setSpacing(2)
-            up_btn = QPushButton("^", parent)
-            up_btn.setObjectName("editOptBtn")
-            up_btn.setFixedWidth(21)
-            up_btn.setToolTip("Move toggle up within On/Off Toggles")
-            up_btn.setEnabled(toggle_idx > 0)
-            up_btn.clicked.connect(
-                lambda _c=False, gid=ctrl.group_id: self._on_move_toggle(gid, -1)
-            )
-            dn_btn = QPushButton("v", parent)
-            dn_btn.setObjectName("editOptBtn")
-            dn_btn.setFixedWidth(21)
-            dn_btn.setToolTip("Move toggle down within On/Off Toggles")
-            dn_btn.setEnabled(toggle_idx < toggle_total - 1)
-            dn_btn.clicked.connect(
-                lambda _c=False, gid=ctrl.group_id: self._on_move_toggle(gid, 1)
-            )
-            move_row.addWidget(up_btn)
-            move_row.addWidget(dn_btn)
-            action_col.addLayout(move_row)
-
-        row.addLayout(action_col)
-        return row
 
     def _build_control_group_box(
         self,
@@ -2802,51 +2745,6 @@ class PackngViewerWindow(QMainWindow):
         self._rebuild_controls_panel()
         if self._last_state is not None:
             self._sync_ui_for_state(self._last_state)
-
-    def _on_move_toggle(self, group_id: str, delta: int) -> None:
-        if self._compositor is None:
-            return
-        essential, dependent = self._compositor.ordered_controls(self._scene_idx)
-        reordered = move_toggle_within_section(essential, group_id, delta)
-        if reordered == essential:
-            return
-        self._compositor.update_scene_labels(
-            self._scene_idx, reordered + dependent
-        )
-        self._mark_labels_dirty()
-        self._rebuild_controls_panel()
-        if self._last_state is not None:
-            self._sync_ui_for_state(self._last_state)
-
-    def _on_invert_toggle(self, group_id: str) -> None:
-        if self._compositor is None:
-            return
-        scene = self._compositor.get_scene(self._scene_idx)
-        controls = list(scene.controls)
-        for idx, ctrl in enumerate(controls):
-            if ctrl.group_id != group_id or len(ctrl.options) != 2:
-                continue
-            controls[idx] = invert_toggle_group(ctrl)
-            self._compositor.update_scene_labels(self._scene_idx, tuple(controls))
-            if self._variant_idx is not None:
-                self._selections = self._compositor.selections_for_variant(
-                    self._scene_idx, self._variant_idx
-                )
-            elif group_id in self._selections:
-                self._selections[group_id] = (
-                    "O01" if self._selections[group_id] == "O00" else "O00"
-                )
-            if group_id in self._preferred_selections:
-                self._preferred_selections[group_id] = (
-                    "O01"
-                    if self._preferred_selections[group_id] == "O00"
-                    else "O00"
-                )
-            self._mark_labels_dirty()
-            self._rebuild_controls_panel()
-            if self._last_state is not None:
-                self._sync_ui_for_state(self._last_state)
-            return
 
     def _mark_labels_dirty(self) -> None:
         self._dirty_labels = True
