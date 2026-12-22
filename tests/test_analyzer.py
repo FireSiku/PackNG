@@ -1437,3 +1437,158 @@ def test_small_four_variant_scene_with_single_shared_mask_uses_four_option_radio
         (2,),
         (3,),
     ]
+
+
+def test_infer_scene_controls_unifies_global_shading_split_twins() -> None:
+    """A dominant global tint toggle preserves itself and unifies spatial-twin halves."""
+    from packng.analyzer import infer_scene_controls
+
+    # 2 lighting halves (Light=0..23, Shaded=24..47) x 4 bottom colors x 6 top squares = 48
+    num_variants = 48
+
+    def bits(indices: list[int]) -> int:
+        m = 0
+        for i in indices:
+            m |= 1 << i
+        return m
+
+    shaded_mask = bits(list(range(24, 48)))
+    mask_counts: dict[int, int] = {shaded_mask: 1_500_000}
+    mask_bboxes: dict[int, BBox] = {shaded_mask: BBox(0, 20, 1000, 900)}
+
+    # Partition shaded_mask via two small sub-masks (would trigger naive Pass-2 deletion)
+    sub_b0 = bits([24 + b * 6 + s for b in (0,) for s in range(6)])
+    sub_b123 = shaded_mask ^ sub_b0
+    mask_counts[sub_b0] = 10_000
+    mask_bboxes[sub_b0] = BBox(100, 500, 600, 200)
+    mask_counts[sub_b123] = 18_000
+    mask_bboxes[sub_b123] = BBox(100, 500, 600, 200)
+
+    # 4 bottom rectangles split into Light-only and Shaded-only identical bboxes
+    rect_boxes = [
+        BBox(100, 500, 400, 180),
+        BBox(110, 510, 390, 175),
+        BBox(120, 520, 380, 170),
+        BBox(130, 530, 370, 165),
+    ]
+    for b in range(1, 4):
+        m_light = bits([b * 6 + s for s in range(6)])
+        m_dark = bits([24 + b * 6 + s for s in range(6)])
+        mask_counts[m_light] = 20_000 + b * 500
+        mask_counts[m_dark] = 20_500 + b * 500
+        mask_bboxes[m_light] = rect_boxes[b]
+        mask_bboxes[m_dark] = rect_boxes[b]
+
+    # 5 non-default top squares split across Light and Shaded; include one small square (1,200 px)
+    # that would fall below 0.1% of 1.5M+ total pixels unless dominant mask is excluded from floor
+    for s in range(1, 6):
+        m_light = bits([b * 6 + s for b in range(4)])
+        m_dark = bits([24 + b * 6 + s for b in range(4)])
+        sq_box = BBox(200 + s * 4, 120, 90, 90)
+        mask_counts[m_light] = 1_200 if s == 5 else (6_000 + s * 400)
+        mask_counts[m_dark] = 1_600 if s == 5 else (6_200 + s * 400)
+        mask_bboxes[m_light] = sq_box
+        mask_bboxes[m_dark] = sq_box
+
+    rels = [
+        f"{'1.Light' if v < 24 else '2.Shaded'}/item_{v % 24 + 1:02d}.png"
+        for v in range(num_variants)
+    ]
+
+    controls = infer_scene_controls(num_variants, mask_counts, mask_bboxes, rels)
+    assert find_dependent_group_ids(num_variants, controls) == frozenset()
+    assert sorted((c.kind, len(c.options)) for c in controls) == [
+        ("radio", 4),
+        ("radio", 6),
+        ("toggle", 2),
+    ]
+    toggle_ctrl = next(c for c in controls if c.kind == "toggle")
+    assert [len(o.support_variants) for o in toggle_ctrl.options] == [24, 24]
+    assert {o.label for o in toggle_ctrl.options} == {"Light", "Shaded"}
+
+
+def test_pack_end_to_end_global_tinted_binary_toggle_factorizes_orthogonally(
+    outputs_root: Path,
+) -> None:
+    """Packing 32 geometric PNGs with a subtle global shading pass yields clean 4x4x2 controls."""
+    from packng.archive import PackngArchive, pack_inputs
+    from packng.models import PackConfig
+    from packng.viewer.compositor import ArchiveCompositor
+
+    src_dir = outputs_root / "ds_global_tint_4x4x2"
+    light_dir = src_dir / "1.Light"
+    shaded_dir = src_dir / "2.Shaded"
+    light_dir.mkdir(parents=True, exist_ok=True)
+    shaded_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(8080)
+    bg = rng.integers(90, 220, size=(160, 160, 3), dtype=np.uint8)
+    bottom_colors = [
+        (190, 70, 70),
+        (70, 180, 90),
+        (70, 100, 200),
+        (200, 175, 70),
+    ]
+    top_colors = [
+        (210, 120, 180),
+        (100, 200, 200),
+        (220, 140, 70),
+        (140, 110, 210),
+    ]
+
+    for shaded_flag in (0, 1):
+        out_sub = shaded_dir if shaded_flag else light_dir
+        for b_idx in range(4):
+            for t_idx in range(4):
+                frame = bg.copy()
+                # Large central foreground canvas region
+                frame[12:148, 12:148] = (150, 150, 160)
+                # Bottom rectangle (4 colors)
+                frame[96:136, 30:130] = bottom_colors[b_idx]
+                # Top square (4 colors, distinct bbox per state like expressions)
+                frame[28:58, 52 + t_idx * 3 : 88 + t_idx * 3] = top_colors[t_idx]
+                # Subtle global lighting tint over the foreground region on Shaded half
+                if shaded_flag == 1:
+                    region = frame[12:148, 12:148].astype(np.int16)
+                    frame[12:148, 12:148] = np.clip(region - 6, 0, 255).astype(np.uint8)
+                idx_num = b_idx * 4 + t_idx + 1
+                Image.fromarray(frame, mode="RGB").save(
+                    out_sub / f"shape_{idx_num:02d}.png"
+                )
+
+    arc_path = outputs_root / "global_tint_4x4x2.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=32, verify_after_pack=True),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        assert arc.verify_all() == 32
+        scene = arc.manifest.scenes[0]
+        assert find_dependent_group_ids(32, scene.controls) == frozenset()
+        assert [(c.kind, len(c.options)) for c in scene.controls] == [
+            ("radio", 4),
+            ("radio", 4),
+            ("toggle", 2),
+        ]
+
+        comp = ArchiveCompositor(arc)
+        g0, g1, g2 = scene.controls
+        seen_variants: set[int] = set()
+        for o0 in g0.options:
+            for o1 in g1.options:
+                for o2 in g2.options:
+                    res = comp.resolve_selection(
+                        0,
+                        {
+                            g0.group_id: o0.option_id,
+                            g1.group_id: o1.option_id,
+                            g2.group_id: o2.option_id,
+                        },
+                        lock_to_originals=True,
+                    )
+                    assert res.is_exact is True
+                    assert res.matched_variant_index is not None
+                    seen_variants.add(res.matched_variant_index)
+        assert len(seen_variants) == 32

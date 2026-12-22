@@ -1387,36 +1387,73 @@ def infer_scene_controls(
         return []
 
     all_mask = (1 << num_variants) - 1
-    shared_total = sum(
-        mask_counts.get(mask, 0)
-        for mask in mask_bboxes
-        if 2 <= mask.bit_count() < num_variants
-    )
-    min_trait_px = max(16, int(shared_total * 0.001))
+    work_counts: dict[int, int] = mask_counts
+    work_bboxes: dict[int, BBox] = mask_bboxes
+    split_toggles: list[int] = []
+    atomic: list[int] = []
 
-    raw_candidates = [
-        mask
-        for mask in mask_bboxes
-        if 2 <= mask.bit_count() < num_variants
-        and mask_counts.get(mask, 0) >= min_trait_px
-    ]
-    if not raw_candidates:
-        return _build_small_scene_radio_fallback(
-            num_variants, mask_bboxes, relative_paths
+    dom_info = _detect_dominant_binary_split(num_variants, mask_counts, mask_bboxes)
+    if dom_info is not None:
+        dom_mask, total_shared = dom_info
+        sub_shared = total_shared - mask_counts.get(dom_mask, 0)
+        sub_min_px = max(16, int(sub_shared * 0.001))
+        sub_raw = sorted(
+            (
+                mask
+                for mask in mask_bboxes
+                if mask != dom_mask
+                and 2 <= mask.bit_count() < num_variants
+                and mask_counts.get(mask, 0) >= sub_min_px
+            ),
+            key=lambda m: mask_counts.get(m, 0),
+            reverse=True,
         )
+        if sub_raw:
+            sub_atomic = _filter_composite_masks(sub_raw, mask_counts) or sub_raw
+            unified = _unify_global_split_twins(
+                dom_mask,
+                all_mask,
+                sub_atomic,
+                _ControlContext(mask_counts, mask_bboxes, relative_paths),
+            )
+            if unified is not None:
+                atomic, work_counts, work_bboxes = unified
+                split_toggles = [dom_mask]
 
-    raw_candidates.sort(key=lambda m: mask_counts.get(m, 0), reverse=True)
+    if not split_toggles:
+        shared_total = sum(
+            mask_counts.get(mask, 0)
+            for mask in mask_bboxes
+            if 2 <= mask.bit_count() < num_variants
+        )
+        min_trait_px = max(16, int(shared_total * 0.001))
 
-    atomic = _filter_composite_masks(raw_candidates, mask_counts)
-    if not atomic:
-        atomic = raw_candidates
+        raw_candidates = [
+            mask
+            for mask in mask_bboxes
+            if 2 <= mask.bit_count() < num_variants
+            and mask_counts.get(mask, 0) >= min_trait_px
+        ]
+        if not raw_candidates:
+            return _build_small_scene_radio_fallback(
+                num_variants, mask_bboxes, relative_paths
+            )
+
+        raw_candidates.sort(key=lambda m: mask_counts.get(m, 0), reverse=True)
+
+        atomic = _filter_composite_masks(raw_candidates, mask_counts)
+        if not atomic:
+            atomic = raw_candidates
 
     # Polynomial O(K^2) greedy clique discovery: spatially coherent cliques first,
     # then general disjoint fallback cliques, ordered by pixel savings so broad
     # primary traits are not crowded out by smaller high-density interaction seams.
     atomic_sorted = sorted(
         atomic,
-        key=lambda m: ((m.bit_count() - 1) * mask_counts.get(m, 0), mask_counts.get(m, 0)),
+        key=lambda m: (
+            (m.bit_count() - 1) * work_counts.get(m, 0),
+            work_counts.get(m, 0),
+        ),
         reverse=True,
     )
     candidate_cliques: list[list[int]] = []
@@ -1425,12 +1462,12 @@ def infer_scene_controls(
         for seed in atomic_sorted:
             clq = [seed]
             used_bits = seed
-            seed_box = mask_bboxes.get(seed)
+            seed_box = work_bboxes.get(seed)
             for other in atomic_sorted:
                 if (used_bits & other) != 0:
                     continue
                 if require_spatial:
-                    other_box = mask_bboxes.get(other)
+                    other_box = work_bboxes.get(other)
                     if (
                         seed_box is None
                         or other_box is None
@@ -1450,6 +1487,36 @@ def infer_scene_controls(
     distinct_sigs = 1
     groups: list[ControlGroup] = []
     group_remainders: dict[str, int] = {}
+
+    for mask in split_toggles:
+        complement = all_mask & ~mask
+        option_masks = [mask, complement] if (mask & 1) else [complement, mask]
+        partition_key = tuple(sorted(option_masks))
+        new_sigs, new_distinct = _extend_variant_signatures(
+            variant_sigs, option_masks
+        )
+        if new_distinct <= distinct_sigs:
+            continue
+        used_partitions.add(partition_key)
+        used_masks.add(mask)
+        variant_sigs = new_sigs
+        distinct_sigs = new_distinct
+        options = _build_group_options(
+            option_masks=option_masks,
+            has_default=True,
+            mask_bboxes=work_bboxes,
+            fallback_bbox=work_bboxes.get(mask),
+            relative_paths=relative_paths,
+        )
+        group_idx = len(groups)
+        groups.append(
+            ControlGroup(
+                group_id=f"G{group_idx:02d}",
+                label=f"Toggle {group_idx + 1}",
+                kind="toggle",
+                options=tuple(options),
+            )
+        )
 
     # Dynamically rank remaining available cliques each round so partially consumed
     # cliques cannot retain pre-consumption weight from already-used primary masks.
@@ -1474,9 +1541,9 @@ def infer_scene_controls(
                 continue
             next_live.append(avail)
             cand_key = (
-                _is_spatially_coherent_clique(avail, mask_bboxes),
-                sum((m.bit_count() - 1) * mask_counts.get(m, 0) for m in avail),
-                sum(mask_counts.get(m, 0) for m in avail),
+                _is_spatially_coherent_clique(avail, work_bboxes),
+                sum((m.bit_count() - 1) * work_counts.get(m, 0) for m in avail),
+                sum(work_counts.get(m, 0) for m in avail),
                 sum(m.bit_count() for m in avail),
                 len(avail),
             )
@@ -1515,11 +1582,11 @@ def infer_scene_controls(
         variant_sigs = new_sigs
         distinct_sigs = new_distinct
 
-        sibling_bbox = _union_bboxes([mask_bboxes[m] for m in avail if m in mask_bboxes])
+        sibling_bbox = _union_bboxes([work_bboxes[m] for m in avail if m in work_bboxes])
         options = _build_group_options(
             option_masks=option_masks,
             has_default=True,
-            mask_bboxes=mask_bboxes,
+            mask_bboxes=work_bboxes,
             fallback_bbox=sibling_bbox,
             relative_paths=relative_paths,
         )
@@ -1562,11 +1629,11 @@ def infer_scene_controls(
         variant_sigs = new_sigs
         distinct_sigs = new_distinct
 
-        bbox = mask_bboxes.get(mask)
+        bbox = work_bboxes.get(mask)
         options = _build_group_options(
             option_masks=option_masks,
             has_default=True,
-            mask_bboxes=mask_bboxes,
+            mask_bboxes=work_bboxes,
             fallback_bbox=bbox,
             relative_paths=relative_paths,
         )
@@ -1593,8 +1660,8 @@ def infer_scene_controls(
     # Absorb subordinate groups whose only non-redundant role is splitting an oversized
     # base-baked remainder option of a higher-weight spatially related radio group.
     ctrl_ctx = _ControlContext(
-        mask_counts=mask_counts,
-        mask_bboxes=mask_bboxes,
+        mask_counts=work_counts,
+        mask_bboxes=work_bboxes,
         relative_paths=relative_paths,
     )
     essential_out = _absorb_remainder_refining_groups(
@@ -1620,6 +1687,10 @@ def infer_scene_controls(
         essential_out = [
             grp for grp in essential_out if grp.group_id not in post_dep_ids
         ]
+
+    essential_out = [g for g in essential_out if g.kind != "toggle"] + [
+        g for g in essential_out if g.kind == "toggle"
+    ]
 
     if not dependent_out:
         return [
@@ -3994,6 +4065,171 @@ def _assign_scene_labels(
     return labels
 
 
+def _bbox_iou(a: BBox, b: BBox) -> float:
+    ix0 = max(a.x, b.x)
+    iy0 = max(a.y, b.y)
+    ix1 = min(a.x + a.width, b.x + b.width)
+    iy1 = min(a.y + a.height, b.y + b.height)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    union = a.area + b.area - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _detect_dominant_binary_split(
+    num_variants: int,
+    mask_counts: dict[int, int],
+    mask_bboxes: dict[int, BBox],
+) -> tuple[int, int] | None:
+    """Detect a single dominant binary mask that may split orthogonal traits across two halves."""
+    shared_masks = [
+        mask for mask in mask_bboxes if 2 <= mask.bit_count() < num_variants
+    ]
+    if len(shared_masks) < 4:
+        return None
+    total_shared = sum(mask_counts.get(m, 0) for m in shared_masks)
+    if total_shared <= 0:
+        return None
+    dom_mask = max(shared_masks, key=lambda m: mask_counts.get(m, 0))
+    dom_px = mask_counts.get(dom_mask, 0)
+    all_mask = (1 << num_variants) - 1
+    dom_comp = all_mask ^ dom_mask
+    if min(dom_mask.bit_count(), dom_comp.bit_count()) < max(2, num_variants // 4):
+        return None
+    if any(
+        m != dom_mask
+        and (m & dom_mask) == 0
+        and mask_counts.get(m, 0) * 2 > dom_px
+        for m in shared_masks
+    ):
+        return None
+    return (dom_mask, total_shared)
+
+
+def _mask_numeric_tokens(mask: int, relative_paths: list[str]) -> frozenset[str]:
+    tokens: set[str] = set()
+    cur = mask
+    while cur:
+        lsb = cur & -cur
+        v_idx = lsb.bit_length() - 1
+        cur ^= lsb
+        if 0 <= v_idx < len(relative_paths):
+            stem = Path(relative_paths[v_idx]).stem.lower()
+            nums = re.findall(r"\d+", stem)
+            if nums:
+                tokens.add(nums[-1].lstrip("0") or "0")
+    return frozenset(tokens)
+
+
+def _unify_global_split_twins(
+    split_mask: int,
+    all_mask: int,
+    sub_atomic: list[int],
+    ctx: _ControlContext,
+) -> tuple[list[int], dict[int, int], dict[int, BBox]] | None:
+    """Pair and unify spatially identical trait halves separated by a global binary pass."""
+    mask_counts = ctx.mask_counts
+    mask_bboxes = ctx.mask_bboxes
+    dom_box = mask_bboxes.get(split_mask)
+    if dom_box is None:
+        return None
+    comp_mask = all_mask ^ split_mask
+    side_a = [
+        m
+        for m in sub_atomic
+        if m != comp_mask and (m & split_mask) == 0 and m in mask_bboxes
+    ]
+    side_b = [
+        m
+        for m in sub_atomic
+        if m != split_mask and (m & comp_mask) == 0 and m in mask_bboxes
+    ]
+    if len(side_a) < 2 or len(side_b) < 2:
+        return None
+
+    side_b_by_pop: dict[int, list[int]] = {}
+    for m in side_b:
+        side_b_by_pop.setdefault(m.bit_count(), []).append(m)
+
+    num_toks: dict[int, frozenset[str]] = {}
+    scored_pairs: list[tuple[float, float, int, int, int, int]] = []
+    for ma in side_a:
+        candidates_b = side_b_by_pop.get(ma.bit_count())
+        if not candidates_b:
+            continue
+        ba = mask_bboxes[ma]
+        if not _bboxes_spatially_related(dom_box, ba):
+            continue
+        pa = mask_counts.get(ma, 0)
+        toks_a = num_toks.setdefault(
+            ma, _mask_numeric_tokens(ma, ctx.relative_paths)
+        )
+        for mb in candidates_b:
+            pb = mask_counts.get(mb, 0)
+            if min(pa, pb) * 3 < max(pa, pb):
+                continue
+            iou = _bbox_iou(ba, mask_bboxes[mb])
+            if iou >= 0.80:
+                toks_b = num_toks.setdefault(
+                    mb, _mask_numeric_tokens(mb, ctx.relative_paths)
+                )
+                tok_overlap = len(toks_a & toks_b)
+                px_sim = min(pa, pb) / max(1, max(pa, pb))
+                scored_pairs.append(
+                    (round(iou, 3), round(px_sim, 3), tok_overlap, pa + pb, ma, mb)
+                )
+
+    if len(scored_pairs) < 2:
+        return None
+    scored_pairs.sort(reverse=True)
+    matched_a: set[int] = set()
+    matched_b: set[int] = set()
+    twin_pairs: list[tuple[int, int]] = []
+    for _iou, _px_sim, _tok_ov, _weight, ma, mb in scored_pairs:
+        if ma in matched_a or mb in matched_b:
+            continue
+        matched_a.add(ma)
+        matched_b.add(mb)
+        twin_pairs.append((ma, mb))
+    min_side = min(len(side_a), len(side_b))
+    if len(twin_pairs) < 2 or len(twin_pairs) * 2 < min_side:
+        return None
+
+    matched_px = sum(
+        mask_counts.get(ma, 0) + mask_counts.get(mb, 0) for ma, mb in twin_pairs
+    )
+    total_side_px = sum(mask_counts.get(m, 0) for m in side_a) + sum(
+        mask_counts.get(m, 0) for m in side_b
+    )
+    if total_side_px <= 0 or matched_px * 2 < total_side_px:
+        return None
+
+    replaced = matched_a | matched_b
+    work_counts = dict(mask_counts)
+    work_bboxes = dict(mask_bboxes)
+    work_atomic = [m for m in sub_atomic if m not in replaced]
+    work_atomic_set = set(work_atomic)
+    for ma, mb in twin_pairs:
+        merged = ma | mb
+        work_counts[merged] = (
+            work_counts.get(merged, 0)
+            + mask_counts.get(ma, 0)
+            + mask_counts.get(mb, 0)
+        )
+        boxes = [mask_bboxes[ma], mask_bboxes[mb]]
+        if merged in work_bboxes:
+            boxes.append(work_bboxes[merged])
+        unioned = _union_bboxes(boxes)
+        if unioned is not None:
+            work_bboxes[merged] = unioned
+        if merged not in work_atomic_set:
+            work_atomic.append(merged)
+            work_atomic_set.add(merged)
+
+    return (work_atomic, work_counts, work_bboxes)
+
+
 def _bboxes_spatially_related(a: BBox, b: BBox) -> bool:
     ix0 = max(a.x, b.x)
     iy0 = max(a.y, b.y)
@@ -4217,6 +4453,10 @@ def _collapse_base_seam_options(
                 for m in opt_masks
                 if (rem_origin != 0 and (m & rem_origin) == m)
                 or mask_counts.get(m, 0) < ref_px * 0.5
+                or (
+                    m.bit_count() < max_n
+                    and mask_counts.get(m, 0) <= ref_px * 0.55
+                )
             ]
             if len(seam_cands) < 2:
                 break
