@@ -860,3 +860,57 @@ def test_viewer_retains_preferred_toggles_across_incompatible_higher_options(
         assert win._selections[t_ctrl.group_id] == t_off
     finally:
         win.close()
+
+
+def test_inspector_unattached_tab_pages_stay_hidden_across_archive_switches(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    """Unattached inspector tab pages must never paint as orphan overlays on top of active tabs."""
+    import numpy as np
+    from PIL import Image
+
+    app = _ensure_qapp()
+    single_arc = outputs_root / "viewer_tab_leak_single.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        single_arc,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    manga_dir = outputs_root / "ds_viewer_tab_leak_manga"
+    manga_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(6060)
+    for page_num in range(1, 4):
+        arr = rng.integers(0, 256, size=(80, 64, 3), dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(manga_dir / f"p_{page_num}.png")
+    manga_arc = outputs_root / "viewer_tab_leak_manga.packng"
+    pack_inputs([manga_dir], manga_arc, PackConfig(compression_level=3))
+
+    win = PackngViewerWindow(initial_archive=None, prompt_association=False)
+    try:
+        win.show()
+        app.processEvents()
+        # Before any archive is loaded, _scenes_page must remain hidden (not floating at 0,0)
+        assert win._scenes_page.isVisible() is False
+
+        # Single-scene archive: Toggles active, _scenes_page hidden
+        win.open_archive(single_arc, use_async=False)
+        app.processEvents()
+        assert win._toggles_page.isVisible() is True
+        assert win._scenes_page.isVisible() is False
+
+        # Switch to pure no-toggle multi-scene archive: Pages active, removed tabs hidden
+        win.open_archive(manga_arc, use_async=False)
+        app.processEvents()
+        assert win._scenes_page.isVisible() is True
+        assert win._toggles_page.isVisible() is False
+        assert win._variants_page.isVisible() is False
+        assert win._layers_page.isVisible() is False
+
+        # Switch back to single-scene archive: _scenes_page hidden again
+        win.open_archive(single_arc, use_async=False)
+        app.processEvents()
+        assert win._toggles_page.isVisible() is True
+        assert win._scenes_page.isVisible() is False
+    finally:
+        win.close()

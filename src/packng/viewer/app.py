@@ -1620,6 +1620,7 @@ class PackngViewerWindow(QMainWindow):
         self._minimap_list = _SceneMinimapList(self._scenes_page)
         self._minimap_list.target_activated.connect(self._on_minimap_target_activated)
         scenes_layout.addWidget(self._minimap_list)
+        self._scenes_page.hide()
 
         # Page: Toggles
         self._toggles_page = QWidget(self._inspector_tabs)
@@ -1705,6 +1706,13 @@ class PackngViewerWindow(QMainWindow):
         try:
             while self._inspector_tabs.count() > 0:
                 self._inspector_tabs.removeTab(0)
+            for page in (
+                self._scenes_page,
+                self._toggles_page,
+                self._variants_page,
+                self._layers_page,
+            ):
+                page.hide()
 
             if scene_count <= 1:
                 self._minimap_list.stop_loading()
