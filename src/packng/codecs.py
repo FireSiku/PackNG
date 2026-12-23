@@ -71,9 +71,11 @@ def encode_zstf(
         raise ValueError(f"Unsupported ZSTF predictor flag: {cfg.predictor:#x}")
 
     height, width, channels = pixels.shape
-    work = pixels
-    if mask is not None:
-        work = np.where(mask[:, :, np.newaxis], pixels, np.uint8(0))
+    work = (
+        _fill_masked_pixels_for_predictor(pixels, mask, cfg.predictor)
+        if mask is not None
+        else pixels
+    )
 
     pixel_bytes = channels * height * width
     mask_row_bytes = (width + 7) // 8
@@ -757,6 +759,44 @@ def _validate_patch_inputs(pixels: np.ndarray, mask: np.ndarray | None) -> None:
                 f"Mask must be bool array of shape {pixels.shape[:2]}, "
                 f"got {mask.dtype} {mask.shape}"
             )
+
+
+def _fill_masked_pixels_for_predictor(
+    pixels: np.ndarray, mask: np.ndarray, predictor: int
+) -> np.ndarray:
+    """Fill inactive mask pixels along the predictor axis to avoid zero-boundary spikes.
+
+    For PRED_SUB (horizontal), carries the nearest preceding active pixel forward
+    across each row; for PRED_UP (vertical), carries down each column. Inactive
+    positions emit zero deltas while active pixels following a gap predict from
+    the last real pixel instead of zero.
+    """
+    if bool(mask.all()):
+        return pixels
+    if predictor == PRED_NONE:
+        return np.where(mask[:, :, np.newaxis], pixels, np.uint8(0))
+
+    height, width = mask.shape
+    if predictor == PRED_SUB:
+        idx_dtype = np.uint16 if width < 65_535 else np.int32
+        col_1based = np.arange(1, width + 1, dtype=idx_dtype)
+        idx = np.where(mask, col_1based, idx_dtype(0))
+        np.maximum.accumulate(idx, axis=1, out=idx)
+        has_prev = idx > 0
+        np.subtract(idx, 1, out=idx, where=has_prev)
+        work = pixels[np.arange(height, dtype=np.intp)[:, None], idx]
+        work[~has_prev] = 0
+        return work
+
+    idx_dtype = np.uint16 if height < 65_535 else np.int32
+    row_1based = np.arange(1, height + 1, dtype=idx_dtype)[:, None]
+    idx = np.where(mask, row_1based, idx_dtype(0))
+    np.maximum.accumulate(idx, axis=0, out=idx)
+    has_prev = idx > 0
+    np.subtract(idx, 1, out=idx, where=has_prev)
+    work = pixels[idx, np.arange(width, dtype=np.intp)]
+    work[~has_prev] = 0
+    return work
 
 
 def _to_planes(pixels: np.ndarray, use_rct: bool) -> np.ndarray:

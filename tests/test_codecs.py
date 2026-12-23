@@ -258,3 +258,60 @@ def test_jxl_layer_roundtrip_opaque_alpha_key_and_masked_copy() -> None:
     assert dec_mask_sm is not None
     assert np.array_equal(dec_mask_sm, semi_mask)
     assert np.array_equal(dec_sm[semi_mask], rgba_semi[semi_mask])
+
+
+def test_zstf_forward_fill_masked_predictors_roundtrip_and_compress_swiss_cheese() -> None:
+    """Forward-fill masked PRED_SUB/PRED_UP stays bit-exact and eliminates gap spikes."""
+    rng = np.random.default_rng(2026)
+    height, width = 128, 128
+    # Smooth bright RGB gradient where zeroing gaps would inject massive +/-200 deltas
+    grad_x = np.linspace(140, 230, width, dtype=np.uint8)
+    grad_y = np.linspace(120, 210, height, dtype=np.uint8)
+    pixels = np.empty((height, width, 3), dtype=np.uint8)
+    pixels[:, :, 0] = grad_x[None, :]
+    pixels[:, :, 1] = grad_y[:, None]
+    pixels[:, :, 2] = 180
+
+    # Swiss-cheese 55% active mask with leading inactive columns/rows
+    mask = rng.random((height, width)) < 0.55
+    mask[:, :4] = False
+    mask[:3, :] = False
+
+    blob_sub = encode_zstf(
+        pixels, mask=mask, options=ZstfEncodeOptions(level=6, predictor=PRED_SUB)
+    )
+    blob_up = encode_zstf(
+        pixels, mask=mask, options=ZstfEncodeOptions(level=6, predictor=PRED_UP)
+    )
+    blob_none = encode_zstf(
+        pixels, mask=mask, options=ZstfEncodeOptions(level=6, predictor=PRED_NONE)
+    )
+
+    for blob in (blob_sub, blob_up, blob_none):
+        dec_px, dec_mask = decode_zstf(blob)
+        assert dec_mask is not None
+        assert np.array_equal(dec_mask, mask)
+        assert np.array_equal(dec_px[mask], pixels[mask])
+
+        compact = decode_zstf_compact(
+            blob, bbox_x=0, bbox_y=0, canvas_width=width, canvas_height=height
+        )
+        canvas = np.zeros((height, width, 4), dtype=np.uint8)
+        if compact.flat_indices is not None and compact.sparse_rgba_u32 is not None:
+            canvas.view(np.uint32).ravel()[compact.flat_indices] = (
+                compact.sparse_rgba_u32
+            )
+        else:
+            assert compact.rgba_pixels is not None and compact.mask is not None
+            canvas[compact.mask] = compact.rgba_pixels[compact.mask]
+        assert np.array_equal(canvas[:, :, :3][mask], pixels[mask])
+
+    # Leading inactive pixels before first active pixel remain 0; gaps carry forward
+    dec_sub, _ = decode_zstf(blob_sub)
+    assert bool(np.all(dec_sub[:, :4] == 0))
+    dec_up, _ = decode_zstf(blob_up)
+    assert bool(np.all(dec_up[:3, :] == 0))
+
+    # Forward-fill predictors shrink Swiss-cheese gradient substantially vs zero-fill PRED_NONE
+    assert len(blob_sub) < len(blob_none) * 0.75
+    assert len(blob_up) < len(blob_none) * 0.75
