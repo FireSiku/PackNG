@@ -6,6 +6,7 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Literal
 
 import orjson
@@ -887,6 +888,259 @@ def apply_default_variant_to_controls(
         ]
         updated.append(reorder_control_options(group, new_order))
     return tuple(updated)
+
+
+def _natural_path_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    parts = re.split(r"(\d+)", text.casefold())
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part) for part in parts if part
+    )
+
+
+def suggest_moved_option_label(relative_path: str) -> str:
+    """Derive a concise default option label from a moved variant's filename.
+
+    Args:
+        relative_path: Variant relative path stored in the manifest.
+
+    Returns:
+        Clean display label suitable for a radio option or toggle.
+    """
+    stem = Path(relative_path).stem.strip()
+    if not stem:
+        return "Moved Variant"
+    tokens = [tok for tok in re.split(r"[\s_\-]+", stem) if tok]
+    if len(tokens) == 2 and tokens[0].isdigit() and not tokens[1].isdigit():
+        return tokens[1]
+    return stem
+
+
+def _next_unique_group_id(controls: tuple[ControlGroup, ...]) -> str:
+    existing = {ctrl.group_id for ctrl in controls}
+    idx = len(controls)
+    while f"G{idx:02d}" in existing:
+        idx += 1
+    return f"G{idx:02d}"
+
+
+def _next_unique_layer_id(scene: SceneSpec, existing: set[str]) -> str:
+    idx = len(scene.layers) + 1
+    while f"{scene.scene_id}_M{idx:04d}" in existing:
+        idx += 1
+    lid = f"{scene.scene_id}_M{idx:04d}"
+    existing.add(lid)
+    return lid
+
+
+def merge_singleton_scene_into_manifest(
+    manifest: ArchiveManifest,
+    source_scene_idx: int,
+    target_scene_idx: int,
+    target_group_id: str | None = None,
+    option_label: str | None = None,
+) -> tuple[ArchiveManifest, int, int]:
+    """Merge a single-variant scene into a same-resolution target scene without re-encoding.
+
+    Reuses the source scene's compressed opaque base layer directly as a full-canvas
+    layer inside the target scene so bit-exact SHA-256 verification is preserved with
+    zero pixel recompression.
+
+    Args:
+        manifest: Current ArchiveManifest.
+        source_scene_idx: Index of the 1-variant scene to move and remove.
+        target_scene_idx: Index of the destination scene (must match canvas dimensions).
+        target_group_id: Existing radio group_id in the target scene to join, or None
+            to create a new top-level On/Off toggle that overrides the scene when enabled.
+        option_label: Optional display label for the new option or toggle.
+
+    Returns:
+        Tuple of (updated ArchiveManifest, updated target_scene_idx, new variant_idx).
+
+    Raises:
+        ValueError: If scene indices are invalid, source has != 1 variant, canvas
+            dimensions differ, or target_group_id is not a valid radio group.
+    """
+    num_scenes = len(manifest.scenes)
+    if not (0 <= source_scene_idx < num_scenes) or not (
+        0 <= target_scene_idx < num_scenes
+    ):
+        raise ValueError("Source or target scene index is out of range")
+    if source_scene_idx == target_scene_idx:
+        raise ValueError("Source and target scene must be different")
+
+    src = manifest.scenes[source_scene_idx]
+    dst = manifest.scenes[target_scene_idx]
+    if len(src.variants) != 1:
+        raise ValueError(
+            f"Only 1-variant scenes can be merged without re-encoding, "
+            f"got {len(src.variants)} variants"
+        )
+    if (src.canvas.width, src.canvas.height) != (dst.canvas.width, dst.canvas.height):
+        raise ValueError(
+            f"Canvas dimensions must match ({src.canvas.width}x{src.canvas.height} "
+            f"!= {dst.canvas.width}x{dst.canvas.height})"
+        )
+
+    if target_group_id is not None:
+        tgt_grp = next(
+            (c for c in dst.controls if c.group_id == target_group_id), None
+        )
+        if tgt_grp is None:
+            raise ValueError(
+                f"Target group {target_group_id!r} not found in scene {dst.scene_id}"
+            )
+        if tgt_grp.kind != "radio":
+            raise ValueError(
+                f"Target group {target_group_id!r} must be a radio group, got {tgt_grp.kind!r}"
+            )
+
+    src_var = src.variants[0]
+    n_old = len(dst.variants)
+    v_new = n_old
+    clean_label = (
+        option_label.strip()
+        if option_label is not None and option_label.strip()
+        else suggest_moved_option_label(src_var.relative_path)
+    )
+
+    existing_lids = {dst.base_layer.layer_id, *(lyr.layer_id for lyr in dst.layers)}
+    max_z = max((lyr.z_order for lyr in dst.layers), default=-1)
+
+    moved_layers: list[LayerSpec] = []
+    moved_base_id = _next_unique_layer_id(dst, existing_lids)
+    max_z += 1
+    moved_base = replace(
+        src.base_layer,
+        layer_id=moved_base_id,
+        role="residual",
+        z_order=max_z,
+        support_variants=(v_new,),
+    )
+    moved_layers.append(moved_base)
+
+    src_lmap = src.layer_map()
+    for orig_lid in src_var.layer_ids:
+        orig_lyr = src_lmap[orig_lid]
+        max_z += 1
+        moved_layers.append(
+            replace(
+                orig_lyr,
+                layer_id=_next_unique_layer_id(dst, existing_lids),
+                role="residual",
+                z_order=max_z,
+                support_variants=(v_new,),
+            )
+        )
+
+    new_var = replace(
+        src_var,
+        variant_id=v_new,
+        layer_ids=tuple(lyr.layer_id for lyr in moved_layers),
+    )
+    new_variants = (*dst.variants, new_var)
+    new_layers = (*dst.layers, *moved_layers)
+    new_canvas = replace(
+        dst.canvas,
+        storage_channels=max(dst.canvas.storage_channels, src.canvas.storage_channels),
+    )
+
+    new_controls = _integrate_moved_variant_controls(
+        dst,
+        v_new=v_new,
+        src_relative_path=src_var.relative_path,
+        preview_bbox=moved_base.bbox,
+        target_group_id=target_group_id,
+        option_label=clean_label,
+    )
+
+    updated_dst = replace(
+        dst,
+        canvas=new_canvas,
+        layers=new_layers,
+        variants=new_variants,
+        controls=new_controls,
+    )
+    new_scenes = [
+        updated_dst if idx == target_scene_idx else sc
+        for idx, sc in enumerate(manifest.scenes)
+        if idx != source_scene_idx
+    ]
+    new_target_idx = (
+        target_scene_idx - 1 if source_scene_idx < target_scene_idx else target_scene_idx
+    )
+    return replace(manifest, scenes=tuple(new_scenes)), new_target_idx, v_new
+
+
+def _integrate_moved_variant_controls(
+    dst: SceneSpec,
+    *,
+    v_new: int,
+    src_relative_path: str,
+    preview_bbox: BBox,
+    target_group_id: str | None,
+    option_label: str,
+) -> tuple[ControlGroup, ...]:
+    n_old = len(dst.variants)
+    updated_existing: list[ControlGroup] = []
+    for grp in dst.controls:
+        if grp.group_id == target_group_id:
+            opts = list(grp.options)
+            new_opt = TraitOption(
+                option_id=f"O{len(opts):02d}",
+                label=option_label,
+                support_variants=(v_new,),
+                preview_bbox=preview_bbox,
+            )
+            single_positions = [
+                i for i, o in enumerate(opts) if len(o.support_variants) == 1
+            ]
+            if single_positions:
+                src_key = _natural_path_key(src_relative_path)
+                insert_at = single_positions[-1] + 1
+                for pos in single_positions:
+                    v_ref = opts[pos].support_variants[0]
+                    ref_key = _natural_path_key(dst.variants[v_ref].relative_path)
+                    if src_key < ref_key:
+                        insert_at = pos
+                        break
+                opts.insert(insert_at, new_opt)
+            else:
+                opts.append(new_opt)
+            renumbered = tuple(
+                replace(opt, option_id=f"O{i:02d}") for i, opt in enumerate(opts)
+            )
+            updated_existing.append(replace(grp, options=renumbered))
+        elif grp.options:
+            opt0 = grp.options[0]
+            new_opt0 = replace(opt0, support_variants=(*opt0.support_variants, v_new))
+            updated_existing.append(replace(grp, options=(new_opt0, *grp.options[1:])))
+        else:
+            updated_existing.append(grp)
+
+    if target_group_id is None:
+        new_gid = _next_unique_group_id(dst.controls)
+        new_toggle = ControlGroup(
+            group_id=new_gid,
+            label=option_label,
+            kind="toggle",
+            options=(
+                TraitOption(
+                    option_id="O00",
+                    label="Default",
+                    support_variants=tuple(range(n_old)),
+                    preview_bbox=None,
+                ),
+                TraitOption(
+                    option_id="O01",
+                    label=option_label,
+                    support_variants=(v_new,),
+                    preview_bbox=preview_bbox,
+                ),
+            ),
+        )
+        return (new_toggle, *updated_existing)
+
+    return tuple(updated_existing)
 
 
 def infer_default_variant_index(

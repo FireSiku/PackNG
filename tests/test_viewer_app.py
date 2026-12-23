@@ -17,7 +17,11 @@ from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 from packng.archive import pack_inputs  # noqa: E402
 from packng.models import PackConfig  # noqa: E402
 from packng.viewer import app as viewer_app  # noqa: E402
-from packng.viewer.app import HighlightSettingsDialog, PackngViewerWindow  # noqa: E402
+from packng.viewer.app import (  # noqa: E402
+    HighlightSettingsDialog,
+    MoveSceneDialog,
+    PackngViewerWindow,
+)
 from packng.viewer.compositor import HighlightStyle  # noqa: E402
 
 
@@ -1026,3 +1030,162 @@ def test_viewer_collapsible_control_groups_show_live_summary_and_persist_rebuild
         assert all(b.is_collapsed() for b in win._collapsible_boxes.values())
     finally:
         win.close()
+
+
+def test_viewer_move_singleton_scene_into_existing_group_and_new_toggle(
+    outputs_root: Path,
+) -> None:
+    """Moving a same-resolution 1-variant scene works into an existing group or new On/Off toggle."""
+    import numpy as np
+    from PIL import Image
+
+    from packng.archive import verify_archive
+
+    app = _ensure_qapp()
+    src_dir = outputs_root / "ds_viewer_move_scene_story"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(7711)
+    base_bg = rng.integers(50, 170, size=(180, 180, 3), dtype=np.uint8)
+    sq_colors = [(200, 60, 60), (60, 190, 80), (60, 90, 210)]
+    bar_colors = [(210, 190, 50), (180, 70, 200)]
+
+    def _clean(sq_i: int, bar_i: int) -> np.ndarray:
+        frame = base_bg.copy()
+        frame[100:165, 35:145] = sq_colors[sq_i]
+        frame[18:50, 45:135] = bar_colors[bar_i]
+        return frame
+
+    # 3 story pages belonging to Scene 0 (01_P1, 02_P2, 04_P4)
+    for fname, sq_i, bar_i, (x0, y0, x1, y1) in (
+        ("01_P1.png", 0, 0, (4, 4, 48, 114)),
+        ("02_P2.png", 1, 1, (132, 4, 176, 114)),
+        ("04_P4.png", 2, 0, (4, 110, 145, 144)),
+    ):
+        frame = _clean(sq_i, bar_i)
+        frame[y0:y1, x0:x1] = (255, 255, 255)
+        frame[y0 + 10 + sq_i * 6 : y0 + 18 + sq_i * 6, x0 + 6 : x1 - 6] = (0, 0, 0)
+        Image.fromarray(frame, mode="RGB").save(src_dir / fname)
+
+    # 6 clean combinatorial frames in Scene 0
+    idx = 1
+    for sq_i in range(3):
+        for bar_i in range(2):
+            Image.fromarray(_clean(sq_i, bar_i), mode="RGB").save(
+                src_dir / f"10_clean_{idx:02d}.png"
+            )
+            idx += 1
+
+    # Completely different same-resolution cut-in frame 03_P3.png -> splits into Scene 1
+    cutin = rng.integers(0, 255, size=(180, 180, 3), dtype=np.uint8)
+    cutin[40:140, 40:140] = (25, 220, 210)
+    Image.fromarray(cutin, mode="RGB").save(src_dir / "03_P3.png")
+
+    arc_group_path = outputs_root / "viewer_move_into_group.packng"
+    arc_toggle_path = outputs_root / "viewer_move_into_toggle.packng"
+    pack_inputs(
+        [src_dir],
+        arc_group_path,
+        PackConfig(compression_level=3, min_shared_savings=32, verify_after_pack=True),
+    )
+    pack_inputs(
+        [src_dir],
+        arc_toggle_path,
+        PackConfig(compression_level=3, min_shared_savings=32, verify_after_pack=True),
+    )
+
+    # Case 1: Move singleton cut-in into Story / Overlay existing radio group
+    win1 = PackngViewerWindow(initial_archive=arc_group_path, prompt_association=False)
+    try:
+        assert win1._compositor is not None
+        assert win1._compositor.scene_count() == 2
+        cutin_scene_idx = next(
+            i
+            for i, sc in enumerate(win1._compositor.manifest.scenes)
+            if len(sc.variants) == 1
+        )
+        main_scene_idx = 1 - cutin_scene_idx
+
+        win1._switch_scene(main_scene_idx, reset_fit=False)
+        assert win1._move_scene_btn.isEnabled() is False
+
+        win1._switch_scene(cutin_scene_idx, reset_fit=False)
+        assert win1._move_scene_btn.isEnabled() is True
+        assert win1._act_move_scene.isEnabled() is True
+
+        dlg = MoveSceneDialog(win1._compositor, cutin_scene_idx, win1)
+        assert dlg.selected_target_scene_index == main_scene_idx
+        assert dlg.selected_target_group_id == "G00"
+        assert dlg.selected_option_label == "P3"
+        dlg.close()
+
+        win1._execute_move_scene(cutin_scene_idx, main_scene_idx, "G00", "P3")
+        app.processEvents()
+        assert win1._compositor.scene_count() == 1
+        merged_scene = win1._compositor.get_scene(0)
+        assert [o.label for o in merged_scene.controls[0].options] == [
+            "None",
+            "P1",
+            "P2",
+            "P3",
+            "P4",
+        ]
+        assert win1._last_state is not None
+        assert Path(win1._last_state.label).name == "03_P3.png"
+    finally:
+        win1.close()
+    assert verify_archive(arc_group_path) == 10
+
+    # Case 2: Move singleton cut-in as a new On/Off Toggle (opaque override + sticky restore)
+    win2 = PackngViewerWindow(initial_archive=arc_toggle_path, prompt_association=False)
+    try:
+        assert win2._compositor is not None
+        cutin_scene_idx = next(
+            i
+            for i, sc in enumerate(win2._compositor.manifest.scenes)
+            if len(sc.variants) == 1
+        )
+        main_scene_idx = 1 - cutin_scene_idx
+
+        dlg2 = MoveSceneDialog(win2._compositor, cutin_scene_idx, win2)
+        dlg2._rb_new_toggle.setChecked(True)
+        assert dlg2.selected_target_group_id is None
+        dlg2.close()
+
+        win2._execute_move_scene(cutin_scene_idx, main_scene_idx, None, "Cut-In P3")
+        app.processEvents()
+        assert win2._compositor.scene_count() == 1
+        scene = win2._compositor.get_scene(0)
+        cutin_toggle = scene.controls[0]
+        assert cutin_toggle.kind == "toggle"
+        assert cutin_toggle.label == "Cut-In P3"
+
+        # Turn toggle OFF, pick a non-default art combination, then toggle ON and OFF again
+        win2._on_toggle_clicked(cutin_toggle.group_id, cutin_toggle, False)
+        art_radio = next(
+            c for c in scene.controls if c.kind == "radio" and c.label != "Story / Overlay"
+        )
+        alt_opt = art_radio.options[-1].option_id
+        win2._on_radio_clicked(art_radio.group_id, alt_opt)
+        assert win2._selections[art_radio.group_id] == alt_opt
+
+        # Enable Cut-In toggle -> immediately displays the opaque cut-in variant
+        win2._on_toggle_clicked(cutin_toggle.group_id, cutin_toggle, True)
+        assert win2._last_state is not None
+        assert Path(win2._last_state.label).name == "03_P3.png"
+
+        # Disable Cut-In toggle -> restores prior non-default radio selection automatically
+        win2._on_toggle_clicked(cutin_toggle.group_id, cutin_toggle, False)
+        assert win2._selections[art_radio.group_id] == alt_opt
+
+        # Unlocked Custom Mix also blits the opaque cut-in layer when toggled ON
+        win2._act_lock_originals.setChecked(False)
+        win2._on_toggle_clicked(cutin_toggle.group_id, cutin_toggle, True)
+        assert win2._last_state is not None
+        assert any(
+            win2._compositor.get_scene(0).layer_map()[lid].mode == "opaque"
+            for lid in win2._last_state.active_layer_ids
+        )
+    finally:
+        win2.close()
+    assert verify_archive(arc_toggle_path) == 10

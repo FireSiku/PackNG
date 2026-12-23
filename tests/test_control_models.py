@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import pytest
+
 from packng.models import (
+    ArchiveManifest,
     BBox,
+    CanvasSpec,
     ControlGroup,
+    LayerSpec,
+    MetadataRef,
+    SceneSpec,
     TraitOption,
+    VariantSpec,
     group_essential_controls,
     invert_toggle_group,
+    merge_singleton_scene_into_manifest,
     move_control_section,
     move_toggle_within_section,
     reorder_control_options,
+    suggest_moved_option_label,
 )
 
 
@@ -134,3 +144,138 @@ def test_group_move_and_invert_on_off_toggles_section() -> None:
     assert inverted.options[1].label == "Blue Dot"
     assert inverted.options[0].support_variants == t2.options[1].support_variants
     assert inverted.options[1].support_variants == t2.options[0].support_variants
+
+
+def _make_stub_scene(
+    scene_id: str,
+    width: int,
+    height: int,
+    rel_paths: list[str],
+    controls: tuple[ControlGroup, ...] = (),
+    channels: int = 3,
+) -> SceneSpec:
+    bbox = BBox(0, 0, width, height)
+    base_layer = LayerSpec(
+        layer_id=f"{scene_id}_base",
+        layer_type="copy",
+        role="base",
+        codec="zstd-filtered",
+        mode="opaque",
+        path=f"layers/{scene_id}_base.zstf",
+        mask_path=None,
+        bbox=bbox,
+        z_order=-1,
+        pixel_count=width * height,
+        compressed_bytes=128,
+        support_variants=tuple(range(len(rel_paths))),
+    )
+    variants = tuple(
+        VariantSpec(
+            variant_id=idx,
+            relative_path=rel,
+            source_format="PNG",
+            export_mode="RGB" if channels == 3 else "RGBA",
+            mtime_ns=0,
+            pixel_sha256=f"{scene_id}_{idx:064d}"[-64:],
+            layer_ids=(),
+            metadata=MetadataRef(),
+            source_bytes=256,
+        )
+        for idx, rel in enumerate(rel_paths)
+    )
+    return SceneSpec(
+        scene_id=scene_id,
+        label=scene_id,
+        canvas=CanvasSpec(width=width, height=height, storage_channels=channels),
+        base_layer=base_layer,
+        layers=(),
+        variants=variants,
+        controls=controls,
+    )
+
+
+def test_merge_singleton_scene_into_existing_radio_group_and_new_toggle() -> None:
+    """Singleton scene merge inserts into a radio group in natural order or creates a top toggle."""
+    assert suggest_moved_option_label("12_P12.png") == "P12"
+    assert suggest_moved_option_label("cutin_panel.png") == "cutin_panel"
+
+    bbox = BBox(0, 0, 64, 64)
+    story_grp = ControlGroup(
+        group_id="G00",
+        label="Story / Overlay",
+        kind="radio",
+        options=(
+            TraitOption("O00", "None", (2, 3), None),
+            TraitOption("O01", "P1", (0,), bbox),
+            TraitOption("O02", "P3", (1,), bbox),
+        ),
+    )
+    shape_grp = ControlGroup(
+        group_id="G01",
+        label="Shape",
+        kind="radio",
+        options=(
+            TraitOption("O00", "Default", (0, 2), bbox),
+            TraitOption("O01", "Square", (1, 3), bbox),
+        ),
+    )
+    sc_target = _make_stub_scene(
+        "S000",
+        64,
+        64,
+        ["01_P1.png", "03_P3.png", "10_clean_1.png", "11_clean_2.png"],
+        controls=(story_grp, shape_grp),
+    )
+    sc_cutin = _make_stub_scene("S001", 64, 64, ["02_P2.png"], channels=4)
+    sc_other_res = _make_stub_scene("S002", 32, 32, ["small.png"])
+    manifest = ArchiveManifest(
+        format_version=1,
+        created_utc="2026-01-01T00:00:00Z",
+        generator="packng/test",
+        scenes=(sc_target, sc_cutin, sc_other_res),
+    )
+
+    # 1. Merge S001 into S000's Story / Overlay radio group (natural order puts P2 between P1 and P3)
+    merged_radio, new_t_idx, new_v_idx = merge_singleton_scene_into_manifest(
+        manifest,
+        source_scene_idx=1,
+        target_scene_idx=0,
+        target_group_id="G00",
+        option_label="P2",
+    )
+    assert len(merged_radio.scenes) == 2
+    assert new_t_idx == 0
+    assert new_v_idx == 4
+    dst = merged_radio.scenes[0]
+    assert dst.canvas.storage_channels == 4
+    assert len(dst.variants) == 5
+    assert dst.variants[4].layer_ids == (dst.layers[-1].layer_id,)
+    assert dst.layers[-1].path == "layers/S001_base.zstf"
+    assert dst.layers[-1].mode == "opaque"
+    assert [o.label for o in dst.controls[0].options] == ["None", "P1", "P2", "P3"]
+    assert dst.controls[0].options[2].support_variants == (4,)
+    assert 4 in dst.controls[1].options[0].support_variants
+
+    # 2. Merge S001 into S000 as a new top-level On/Off toggle
+    merged_toggle, new_t_idx2, new_v_idx2 = merge_singleton_scene_into_manifest(
+        manifest,
+        source_scene_idx=1,
+        target_scene_idx=0,
+        target_group_id=None,
+        option_label="Cut-In",
+    )
+    assert new_t_idx2 == 0
+    assert new_v_idx2 == 4
+    dst2 = merged_toggle.scenes[0]
+    assert dst2.controls[0].kind == "toggle"
+    assert dst2.controls[0].label == "Cut-In"
+    assert dst2.controls[0].options[0].support_variants == (0, 1, 2, 3)
+    assert dst2.controls[0].options[1].support_variants == (4,)
+    assert 4 in dst2.controls[1].options[0].support_variants
+    assert 4 in dst2.controls[2].options[0].support_variants
+
+    # 3. Validation guards reject mismatched dimensions and multi-variant source scenes
+    with pytest.raises(ValueError, match="Canvas dimensions must match"):
+        merge_singleton_scene_into_manifest(manifest, 2, 0)
+    with pytest.raises(ValueError, match="Only 1-variant scenes"):
+        merge_singleton_scene_into_manifest(manifest, 0, 1)

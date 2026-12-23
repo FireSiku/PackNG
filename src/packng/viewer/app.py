@@ -95,6 +95,7 @@ from packng.models import (
     group_essential_controls,
     infer_default_variant_index,
     move_control_section,
+    suggest_moved_option_label,
 )
 from packng.platform_assoc import (
     is_association_supported,
@@ -576,6 +577,170 @@ class _CollapsibleGroupBox(QGroupBox):
             event.accept()
             return
         super().mousePressEvent(event)
+
+
+class MoveSceneDialog(QDialog):
+    """Dialog for merging a 1-variant scene into a same-resolution target scene."""
+
+    def __init__(
+        self,
+        compositor: ArchiveCompositor,
+        source_scene_idx: int,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Move Scene into Another Scene")
+        self.setMinimumWidth(460)
+        self._compositor = compositor
+        self._source_scene_idx = source_scene_idx
+
+        src_scene = compositor.get_scene(source_scene_idx)
+        src_name = Path(src_scene.variants[0].relative_path).name
+        src_dims = (src_scene.canvas.width, src_scene.canvas.height)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            f"Move \"{src_scene.label}\" ({src_name}, {src_dims[0]}x{src_dims[1]}) "
+            "into another scene with matching dimensions:",
+            self,
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        self._target_scene_combo = QComboBox(self)
+        for idx, sc in enumerate(compositor.manifest.scenes):
+            if idx == source_scene_idx:
+                continue
+            if (sc.canvas.width, sc.canvas.height) != src_dims:
+                continue
+            self._target_scene_combo.addItem(
+                f"{sc.label} ({len(sc.variants)} variants)", idx
+            )
+        self._target_scene_combo.currentIndexChanged.connect(
+            self._refresh_target_groups
+        )
+        form.addRow("Target scene:", self._target_scene_combo)
+
+        self._label_edit = QLineEdit(
+            suggest_moved_option_label(src_scene.variants[0].relative_path), self
+        )
+        self._label_edit.textChanged.connect(self._sync_ok_button)
+        form.addRow("Option / toggle label:", self._label_edit)
+        layout.addLayout(form)
+
+        placement_box = QGroupBox("Control Placement in Target Scene", self)
+        placement_layout = QVBoxLayout(placement_box)
+        placement_layout.setSpacing(6)
+
+        self._placement_group = QButtonGroup(self)
+        self._rb_existing_group = QRadioButton(
+            "Add as an option in an existing radio group:", placement_box
+        )
+        self._rb_new_toggle = QRadioButton(
+            "Create a new On/Off Toggle (overrides view when enabled, restores selection when off)",
+            placement_box,
+        )
+        self._placement_group.addButton(self._rb_existing_group)
+        self._placement_group.addButton(self._rb_new_toggle)
+
+        self._target_group_combo = QComboBox(placement_box)
+        self._rb_existing_group.toggled.connect(self._on_placement_mode_changed)
+        self._rb_new_toggle.toggled.connect(self._on_placement_mode_changed)
+
+        placement_layout.addWidget(self._rb_existing_group)
+        placement_layout.addWidget(self._target_group_combo)
+        placement_layout.addWidget(self._rb_new_toggle)
+        layout.addWidget(placement_box)
+
+        note = QLabel(
+            "Instant lossless merge (manifest only; no pixels are re-encoded). "
+            "The source scene will be removed from the scene list.",
+            self,
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #96a0b2; font-size: 11px;")
+        layout.addWidget(note)
+
+        self._buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        layout.addWidget(self._buttons)
+
+        self._refresh_target_groups()
+
+    @property
+    def selected_target_scene_index(self) -> int:
+        """Return the chosen destination scene index."""
+        return int(self._target_scene_combo.currentData())
+
+    @property
+    def selected_target_group_id(self) -> str | None:
+        """Return the chosen radio group_id, or None to create a new On/Off toggle."""
+        if (
+            self._rb_existing_group.isEnabled()
+            and self._rb_existing_group.isChecked()
+            and self._target_group_combo.count() > 0
+        ):
+            return str(self._target_group_combo.currentData())
+        return None
+
+    @property
+    def selected_option_label(self) -> str:
+        """Return the trimmed option/toggle label entered by the user."""
+        return self._label_edit.text().strip()
+
+    def _refresh_target_groups(self) -> None:
+        self._target_group_combo.clear()
+        if self._target_scene_combo.count() == 0:
+            self._rb_existing_group.setEnabled(False)
+            self._target_group_combo.setEnabled(False)
+            self._rb_new_toggle.setChecked(True)
+            self._sync_ok_button()
+            return
+
+        target_idx = int(self._target_scene_combo.currentData())
+        essential, _ = self._compositor.ordered_controls(target_idx)
+        radio_groups = [c for c in essential if c.kind == "radio"]
+        preferred_pos = 0
+        for pos, grp in enumerate(radio_groups):
+            self._target_group_combo.addItem(
+                f"{grp.label} ({len(grp.options)} options)", grp.group_id
+            )
+            if "story" in grp.label.lower() or "overlay" in grp.label.lower():
+                preferred_pos = pos
+
+        if radio_groups:
+            self._rb_existing_group.setEnabled(True)
+            self._target_group_combo.setCurrentIndex(preferred_pos)
+            self._rb_existing_group.setChecked(True)
+            self._target_group_combo.setEnabled(True)
+        else:
+            self._rb_existing_group.setEnabled(False)
+            self._target_group_combo.setEnabled(False)
+            self._rb_new_toggle.setChecked(True)
+        self._sync_ok_button()
+
+    def _on_placement_mode_changed(self) -> None:
+        self._target_group_combo.setEnabled(
+            self._rb_existing_group.isEnabled()
+            and self._rb_existing_group.isChecked()
+            and self._target_group_combo.count() > 0
+        )
+
+    def _sync_ok_button(self) -> None:
+        ok_btn = self._buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setEnabled(
+                self._target_scene_combo.count() > 0
+                and bool(self._label_edit.text().strip())
+            )
 
 
 class HighlightSettingsDialog(QDialog):
@@ -1626,6 +1791,11 @@ class PackngViewerWindow(QMainWindow):
         self._act_set_thumbnail.setEnabled(False)
         self._act_set_thumbnail.triggered.connect(self._on_set_current_as_thumbnail)
         menu_file.addAction(self._act_set_thumbnail)
+
+        self._act_move_scene = QAction("&Move Scene into Another Scene...", self)
+        self._act_move_scene.setEnabled(False)
+        self._act_move_scene.triggered.connect(self._on_move_scene)
+        menu_file.addAction(self._act_move_scene)
         menu_file.addSeparator()
 
         act_export_one = QAction("&Export Current PNG...", self)
@@ -1734,10 +1904,14 @@ class PackngViewerWindow(QMainWindow):
         self._scene_combo.currentIndexChanged.connect(self._on_scene_combo_changed)
         self._rename_scene_btn = QPushButton("Rename Scene", self)
         self._rename_scene_btn.clicked.connect(self._on_rename_scene)
+        self._move_scene_btn = QPushButton("Move Scene...", self)
+        self._move_scene_btn.setEnabled(False)
+        self._move_scene_btn.clicked.connect(self._on_move_scene)
 
         self._act_scene_lbl = toolbar.addWidget(self._scene_label_widget)
         self._act_scene_combo = toolbar.addWidget(self._scene_combo)
         self._act_rename_scene = toolbar.addWidget(self._rename_scene_btn)
+        self._act_move_scene_btn = toolbar.addWidget(self._move_scene_btn)
         self._act_scene_sep = toolbar.addSeparator()
 
         toolbar.addAction(self._act_prev)
@@ -1979,8 +2153,52 @@ class PackngViewerWindow(QMainWindow):
         self._act_scene_lbl.setVisible(multi)
         self._act_scene_combo.setVisible(multi)
         self._act_rename_scene.setVisible(multi)
+        self._act_move_scene_btn.setVisible(multi)
         self._act_scene_sep.setVisible(multi)
         self._syncing_ui = False
+
+    def _compatible_move_targets(self, source_idx: int) -> list[int]:
+        if self._compositor is None:
+            return []
+        scenes = self._compositor.manifest.scenes
+        if not (0 <= source_idx < len(scenes)):
+            return []
+        src = scenes[source_idx]
+        if len(src.variants) != 1:
+            return []
+        dims = (src.canvas.width, src.canvas.height)
+        return [
+            idx
+            for idx, sc in enumerate(scenes)
+            if idx != source_idx and (sc.canvas.width, sc.canvas.height) == dims
+        ]
+
+    def _update_move_scene_action_state(self) -> None:
+        if self._compositor is None or self._compositor.scene_count() <= 1:
+            self._act_move_scene.setEnabled(False)
+            self._move_scene_btn.setEnabled(False)
+            self._move_scene_btn.setToolTip(
+                "Requires a multi-scene archive with a matching-resolution scene."
+            )
+            return
+        scene = self._compositor.get_scene(self._scene_idx)
+        targets = self._compatible_move_targets(self._scene_idx)
+        can_move = len(targets) > 0
+        self._act_move_scene.setEnabled(can_move)
+        self._move_scene_btn.setEnabled(can_move)
+        if can_move:
+            self._move_scene_btn.setToolTip(
+                "Move this 1-variant scene into another matching-resolution scene"
+            )
+        elif len(scene.variants) != 1:
+            self._move_scene_btn.setToolTip(
+                "Only 1-variant scenes can be moved into another scene."
+            )
+        else:
+            self._move_scene_btn.setToolTip(
+                f"No other scene shares dimensions "
+                f"{scene.canvas.width}x{scene.canvas.height}."
+            )
 
     def _switch_scene(
         self,
@@ -2009,6 +2227,7 @@ class PackngViewerWindow(QMainWindow):
             )
             target_v = default_v if default_v is not None else 0
         self._display_variant(target_v, reset_fit=reset_fit)
+        self._update_move_scene_action_state()
         self._schedule_neighbor_prefetch()
 
     def _rebuild_controls_panel(self) -> None:
@@ -2904,6 +3123,82 @@ class PackngViewerWindow(QMainWindow):
         self._syncing_ui = True
         self._scene_combo.setCurrentIndex(self._scene_idx)
         self._syncing_ui = False
+
+    def _on_move_scene(self) -> None:
+        if self._archive is None or self._compositor is None:
+            return
+        targets = self._compatible_move_targets(self._scene_idx)
+        if not targets:
+            scene = self._compositor.get_scene(self._scene_idx)
+            if len(scene.variants) != 1:
+                msg = "Only single-variant scenes can be moved into another scene."
+            else:
+                msg = (
+                    f"No other scene matches this scene's dimensions "
+                    f"({scene.canvas.width}x{scene.canvas.height})."
+                )
+            QMessageBox.information(self, "Move Scene", msg)
+            return
+        dlg = MoveSceneDialog(self._compositor, self._scene_idx, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._execute_move_scene(
+            self._scene_idx,
+            dlg.selected_target_scene_index,
+            dlg.selected_target_group_id,
+            dlg.selected_option_label,
+        )
+
+    def _execute_move_scene(
+        self,
+        source_scene_idx: int,
+        target_scene_idx: int,
+        target_group_id: str | None,
+        option_label: str,
+    ) -> None:
+        if self._archive is None or self._compositor is None:
+            return
+        src_label = self._compositor.get_scene(source_scene_idx).label
+        archive_path = self._archive.path
+        self._stop_prefetch()
+        self._minimap_list.stop_loading()
+        try:
+            updated_manifest, new_target_idx, new_var_idx = (
+                self._compositor.merge_singleton_scene(
+                    source_scene_idx,
+                    target_scene_idx,
+                    target_group_id=target_group_id,
+                    option_label=option_label,
+                )
+            )
+            self._archive.close()
+            try:
+                update_manifest(archive_path, updated_manifest)
+            finally:
+                self._archive = PackngArchive(archive_path)
+                self._compositor.rebind_archive(self._archive)
+        except (ValueError, OSError) as exc:
+            QMessageBox.critical(
+                self, "Move Scene Failed", f"Could not move scene:\n{exc}"
+            )
+            return
+
+        self._dirty_labels = False
+        self._save_labels_btn.setEnabled(False)
+        self._canvas.clear_pixmap_cache()
+        self._collapsed_groups = {}
+        self._layers_list_scene_key = None
+        self._layers_list_dirty = False
+        self._refresh_archive_mode_and_tabs()
+        self._populate_scene_selector()
+        self._switch_scene(
+            new_target_idx, reset_fit=False, initial_variant_idx=new_var_idx
+        )
+        dst_label = self._compositor.get_scene(new_target_idx).label
+        self._status.showMessage(
+            f"Moved '{src_label}' into '{dst_label}' as '{option_label}' "
+            "(manifest updated, no pixels re-encoded)."
+        )
         if self._compositor.scene_count() > 1 and not self._is_page_mode:
             self._minimap_list.populate(
                 self._compositor,

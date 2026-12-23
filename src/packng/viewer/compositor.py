@@ -30,6 +30,7 @@ from packng.models import (
     flatten_control_sections,
     group_essential_controls,
     infer_default_variant_index,
+    merge_singleton_scene_into_manifest,
 )
 
 HighlightMode = Literal["border", "overlay", "both"]
@@ -775,8 +776,12 @@ class ArchiveCompositor:
         synth_layers: list[str] = []
         for layer in sorted(scene.layers, key=lambda lyr: lyr.z_order):
             layer_sup = set(layer.support_variants)
-            if layer.role == "shared" and any(
-                grp_sup <= layer_sup for grp_sup in active_group_supports
+            if (
+                layer.role == "shared"
+                and any(grp_sup <= layer_sup for grp_sup in active_group_supports)
+            ) or (
+                layer.mode == "opaque"
+                and any(grp_sup == layer_sup for grp_sup in active_group_supports)
             ):
                 synth_layers.append(layer.layer_id)
 
@@ -1174,6 +1179,53 @@ class ArchiveCompositor:
             )
 
         return self._manifest
+
+    def merge_singleton_scene(
+        self,
+        source_scene_idx: int,
+        target_scene_idx: int,
+        target_group_id: str | None = None,
+        option_label: str | None = None,
+    ) -> tuple[ArchiveManifest, int, int]:
+        """Merge a 1-variant scene into a same-resolution target scene in memory.
+
+        Refreshes internal scene lookup tables and invalidates cached composites
+        and swatches impacted by the scene removal/merge.
+
+        Args:
+            source_scene_idx: Index of the 1-variant source scene to move.
+            target_scene_idx: Index of the destination scene.
+            target_group_id: Existing radio group_id in the target scene, or None
+                to create a new top-level On/Off toggle.
+            option_label: Optional display label for the moved option/toggle.
+
+        Returns:
+            Tuple of (updated ArchiveManifest, new target_scene_idx, new variant_idx).
+        """
+        new_manifest, new_target_idx, new_var_idx = merge_singleton_scene_into_manifest(
+            self._manifest,
+            source_scene_idx=source_scene_idx,
+            target_scene_idx=target_scene_idx,
+            target_group_id=target_group_id,
+            option_label=option_label,
+        )
+        with self._cache_lock:
+            self._manifest = new_manifest
+            self._ordered_controls_cache.clear()
+            self._layer_map_cache.clear()
+            self._layer_scene_dims.clear()
+            for idx, sc in enumerate(self._manifest.scenes):
+                dims = (sc.canvas.width, sc.canvas.height)
+                self._layer_map_cache[idx] = sc.layer_map()
+                self._layer_scene_dims[sc.base_layer.layer_id] = dims
+                for lyr in sc.layers:
+                    self._layer_scene_dims[lyr.layer_id] = dims
+            self._composite_cache.clear()
+            self._swatch_cache.clear()
+            self._variant_thumb_cache.clear()
+            self._region_mask_cache.clear()
+            self._highlight_cache.clear()
+        return self._manifest, new_target_idx, new_var_idx
 
 
 def _pack_rgba_u32(rgb: tuple[int, int, int], opacity_pct: int) -> np.uint32:
