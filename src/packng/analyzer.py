@@ -343,6 +343,53 @@ def curate_and_partition_scenes(
                 scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})..."
             )
 
+    small_multi_jobs: list[tuple[tuple[int, int], list[DiscoveredImage], bool]] = []
+    large_multi_keys: list[tuple[int, int]] = []
+    for res_key in res_order:
+        count_k = len(res_groups[res_key])
+        if count_k <= 1:
+            continue
+        if count_k <= 4:
+            items = sorted(
+                res_groups[res_key],
+                key=lambda entry: natural_sort_key(entry.relative_path),
+            )
+            est_bytes = res_key[0] * res_key[1] * 5
+            retain_canvas = retained_scan_bytes + est_bytes <= scan_ram_cap
+            if retain_canvas:
+                retained_scan_bytes += est_bytes
+            small_multi_jobs.append((res_key, items, retain_canvas))
+        else:
+            large_multi_keys.append(res_key)
+
+    if small_multi_jobs:
+        sm_workers = _resolve_io_workers(config.max_workers, len(small_multi_jobs))
+
+        def _scan_small_multi_job(
+            job: tuple[tuple[int, int], list[DiscoveredImage], bool],
+        ) -> tuple[tuple[int, int], _ScannedResBucket]:
+            rk, items, retain = job
+            return rk, _scan_resolution_bucket(
+                items, max_workers=1, retain_canvas=retain
+            )
+
+        for res_key, bucket in _iter_parallel_bounded(
+            small_multi_jobs, _scan_small_multi_job, sm_workers
+        ):
+            if monitor is not None:
+                monitor.check_cancelled()
+            scanned_imgs += len(bucket.records)
+            _emit_scan(
+                scanned_imgs, f"Scanning images ({scanned_imgs}/{total_imgs})..."
+            )
+            if config.dedupe_exact and len(bucket.records) > 1:
+                _curate_exact_duplicates_in_bucket(bucket, curated)
+            if config.dedupe_lossy_reencodes and len(bucket.records) > 1:
+                _curate_lossy_reencodes_in_bucket(
+                    bucket, curated, max_cache_bytes=dedupe_cache_bytes
+                )
+            scanned_buckets[res_key] = bucket
+
     def _on_bucket_scan_batch(delta: int) -> None:
         nonlocal scanned_imgs
         scanned_imgs += delta
@@ -350,9 +397,7 @@ def curate_and_partition_scenes(
 
     scan_batch_cb = _on_bucket_scan_batch if monitor is not None else None
 
-    for res_key in res_order:
-        if len(res_groups[res_key]) <= 1:
-            continue
+    for res_key in large_multi_keys:
         if monitor is not None:
             monitor.check_cancelled()
         items = sorted(
@@ -3881,7 +3926,8 @@ def _curate_lower_res_buckets(
         scanned_buckets.keys(), key=lambda wh: (wh[0] * wh[1], wh[0]), reverse=True
     )
     total_keys = max(1, len(ordered_keys))
-    kept_higher: list[_ScannedResBucket] = []
+    kept_higher: list[tuple[tuple[int, int], _ScannedResBucket]] = []
+    coarse_cache: dict[tuple[int, int], np.ndarray] = {}
     if on_progress is not None:
         on_progress(0, total_keys)
 
@@ -3894,17 +3940,19 @@ def _curate_lower_res_buckets(
         lo_w, lo_h = lo_bucket.width, lo_bucket.height
         lo_area = lo_w * lo_h
         lo_ar = lo_w / lo_h
+        lo_coarse = _build_dedupe_coarse_matrix(lo_bucket.records)
 
         eligible_hi = [
-            hb
-            for hb in kept_higher
+            (hb_key, hb)
+            for hb_key, hb in kept_higher
             if hb.records
             and (hb.width * hb.height) > lo_area
             and abs(lo_ar - (hb.width / hb.height)) / max(lo_ar, hb.width / hb.height)
             <= _DEDUPE_MAX_ASPECT_REL_DIFF
         ]
         if not eligible_hi:
-            kept_higher.append(lo_bucket)
+            coarse_cache[key] = lo_coarse
+            kept_higher.append((key, lo_bucket))
             if on_progress is not None:
                 on_progress(b_idx, total_keys)
             continue
@@ -3913,10 +3961,10 @@ def _curate_lower_res_buckets(
             max_cache_bytes
         )
         survivors: list[_CuratedScanRecord] = []
+        survivor_indices: list[int] = []
 
-        hi_records = [hi_rec for hb in eligible_hi for hi_rec in hb.records]
-        lo_coarse = _build_dedupe_coarse_matrix(lo_bucket.records)
-        hi_coarse = _build_dedupe_coarse_matrix(hi_records)
+        hi_records = [hi_rec for _, hb in eligible_hi for hi_rec in hb.records]
+        hi_coarse = np.vstack([coarse_cache[hb_key] for hb_key, _ in eligible_hi])
         cand_rows, cand_cols = _coarse_dedupe_candidate_pairs(
             lo_coarse, hi_coarse, same_set=False
         )
@@ -3934,6 +3982,7 @@ def _curate_lower_res_buckets(
             candidates = cands_by_lo.get(lo_idx)
             if not candidates:
                 survivors.append(lo_rec)
+                survivor_indices.append(lo_idx)
                 continue
 
             candidates.sort(key=lambda pair: pair[0])
@@ -3965,10 +4014,16 @@ def _curate_lower_res_buckets(
                 lo_bucket.had_non_exact_drop = True
             else:
                 survivors.append(lo_rec)
+                survivor_indices.append(lo_idx)
 
         lo_bucket.records = survivors
         if survivors:
-            kept_higher.append(lo_bucket)
+            coarse_cache[key] = (
+                lo_coarse
+                if len(survivor_indices) == lo_coarse.shape[0]
+                else lo_coarse[survivor_indices]
+            )
+            kept_higher.append((key, lo_bucket))
         if on_progress is not None:
             on_progress(b_idx, total_keys)
 

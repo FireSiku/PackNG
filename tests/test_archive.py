@@ -958,3 +958,76 @@ def test_pack_inputs_split_packages_writes_verified_archives_with_thumbnails(
             assert arc.manifest.scenes[0].scene_id == "S000"
             assert arc.read_thumbnail() is not None
             assert arc.verify_all() == 2
+
+
+def test_resolve_encode_worker_budget_distributes_codec_threads() -> None:
+    """High-level Zstd and JXL cap concurrent tasks at 8 and distribute remaining cores."""
+    from packng.archive import _resolve_encode_worker_budget
+
+    # 16 CPU workers on 4 layers -> 4 concurrent tasks x 4 codec threads each
+    assert _resolve_encode_worker_budget(
+        PackConfig(codec="zstd-filtered", compression_level=16, max_workers=16), 4
+    ) == (4, 4)
+    # 16 CPU workers on 20 small scenes -> capped at 8 tasks x 2 codec threads each
+    assert _resolve_encode_worker_budget(
+        PackConfig(codec="zstd-filtered", compression_level=16, max_workers=16), 20
+    ) == (8, 2)
+    # Low-level Zstd (level < 10) uses all 16 tasks x 1 thread
+    assert _resolve_encode_worker_budget(
+        PackConfig(codec="zstd-filtered", compression_level=6, max_workers=16), 20
+    ) == (16, 1)
+    # Single worker config stays strictly single-threaded
+    assert _resolve_encode_worker_budget(
+        PackConfig(codec="jxl-lossless", compression_level=7, max_workers=1), 10
+    ) == (1, 1)
+
+
+def test_streaming_pack_prioritizes_large_scene_zero_to_skip_preamble_rewrite(
+    outputs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-scene packs with >5 scenes encode Scene 0 first so finalize never rewrites the ZIP."""
+    from packng import archive as archive_mod
+
+    src_dir = outputs_root / "ds_scene0_first_preamble"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(31415)
+
+    # Scene 0: large scene (3 variants, 64x64) -> sorts first by natural path
+    base0 = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    for v_idx in range(3):
+        arr = base0.copy()
+        arr[8:24, 8 + v_idx * 10 : 18 + v_idx * 10] = (200, 40 * v_idx, 60)
+        Image.fromarray(arr, mode="RGB").save(src_dir / f"00_scene0_v{v_idx}.png")
+
+    # Scenes 1..7: 7 small singleton scenes (> _STREAM_ZIP_SCENE_WINDOW=5)
+    for s_idx in range(1, 8):
+        arr = rng.integers(0, 256, size=(64 + s_idx * 4, 64, 3), dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(src_dir / f"{s_idx:02d}_small.png")
+
+    rewrite_calls: list[Path] = []
+    orig_rewrite = archive_mod._rewrite_archive_zip
+
+    def _spy_rewrite(*args: object, **kwargs: object) -> None:
+        rewrite_calls.append(Path(str(args[0])))
+        orig_rewrite(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(archive_mod, "_rewrite_archive_zip", _spy_rewrite)
+
+    arc_path = outputs_root / "scene0_first_no_rewrite.packng"
+    stats = pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(
+            compression_level=3,
+            include_thumbnail=True,
+            verify_after_pack=True,
+        ),
+    )
+
+    assert stats.scene_count == 8
+    assert stats.variant_count == 10
+    assert rewrite_calls == []
+    assert arc_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    with PackngArchive(arc_path) as arc:
+        assert arc.read_thumbnail() is not None
+        assert arc.verify_all() == 10

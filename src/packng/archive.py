@@ -895,10 +895,10 @@ def _pack_split_packages(
             s_in = replace(s_in, label=stem)
         labeled_pairs.append((s_in, pre_scan))
 
-    workers = (
+    total_workers = (
         cfg.max_workers
         if cfg.max_workers is not None
-        else max(1, min(12, os.cpu_count() or 1))
+        else max(1, min(16, os.cpu_count() or 1))
     )
     small_idxs = [
         idx for idx, (s_in, _) in enumerate(labeled_pairs) if len(s_in.images) <= 2
@@ -937,16 +937,11 @@ def _pack_split_packages(
             )
         )
 
-    if len(small_idxs) > 1 and workers > 1:
-        pool_workers = (
-            min(8, workers, len(small_idxs))
-            if (
-                (cfg.codec == "zstd-filtered" and cfg.compression_level >= 10)
-                or cfg.codec == "jxl-lossless"
-            )
-            else min(workers, len(small_idxs))
+    if len(small_idxs) > 1 and total_workers > 1:
+        pool_workers, nested_threads = _resolve_encode_worker_budget(
+            cfg, len(small_idxs)
         )
-        nested_cfg = replace(cfg, zstd_workers=1, max_workers=1)
+        nested_cfg = replace(cfg, zstd_workers=nested_threads, max_workers=1)
         small_total = len(small_idxs)
         small_done = 0
         _emit_pkg(
@@ -1221,10 +1216,10 @@ def pack_inputs(
         )
         return _pack_split_packages(prepared, output_path, cfg, monitor=monitor)
 
-    workers = (
+    total_workers = (
         cfg.max_workers
         if cfg.max_workers is not None
-        else max(1, min(12, os.cpu_count() or 1))
+        else max(1, min(16, os.cpu_count() or 1))
     )
     small_idxs = [
         idx for idx, (s_in, _) in enumerate(scene_pairs) if len(s_in.images) <= 2
@@ -1232,6 +1227,17 @@ def pack_inputs(
     large_idxs = [
         idx for idx, (s_in, _) in enumerate(scene_pairs) if len(s_in.images) > 2
     ]
+    # Encode Scene 0 before any streaming flush when thumbnails are enabled so the
+    # preamble is written upfront instead of rewriting the full archive on finalize.
+    prioritize_scene_zero = (
+        cfg.include_thumbnail
+        and len(scene_pairs) > _STREAM_ZIP_SCENE_WINDOW
+    )
+    if prioritize_scene_zero:
+        if 0 in small_idxs:
+            small_idxs.remove(0)
+        elif 0 in large_idxs:
+            large_idxs.remove(0)
 
     total_scenes = max(1, len(scene_pairs))
     total_work = max(1, sum(len(s_in.images) for s_in, _ in scene_pairs))
@@ -1262,6 +1268,76 @@ def pack_inputs(
             )
         )
 
+    def _encode_single_scene_streaming(
+        writer: _StreamingArchiveWriter, s_idx: int, *, emit_factorize: bool
+    ) -> None:
+        nonlocal completed_work, completed_scenes
+        if monitor is not None:
+            monitor.check_cancelled()
+        s_input, pre_scan = scene_pairs[s_idx]
+        s_weight = len(s_input.images)
+        scene_num = completed_scenes + 1
+        base_work = float(completed_work)
+        last_fact_pct = -1
+
+        def _on_factorize(
+            frac: float,
+            lbl: str = s_input.label,
+            s_num: int = scene_num,
+            weight: int = s_weight,
+            start_w: float = base_work,
+        ) -> None:
+            nonlocal last_fact_pct
+            if monitor is None:
+                return
+            monitor.check_cancelled()
+            clamped = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+            pct = int(clamped * 100)
+            if pct <= last_fact_pct:
+                return
+            last_fact_pct = pct
+            _emit_encode(
+                start_w + weight * (0.3 * clamped),
+                pct,
+                100,
+                f"Scene {s_num}/{total_scenes} ({lbl}): Factorizing {weight} variants",
+                step_is_percent=True,
+            )
+
+        def _on_layer(
+            done_l: int,
+            total_l: int,
+            lbl: str = s_input.label,
+            s_num: int = scene_num,
+            weight: int = s_weight,
+            start_w: float = base_work,
+            has_fact: bool = emit_factorize,
+        ) -> None:
+            layer_frac = done_l / max(1, total_l)
+            prog = (0.3 + 0.7 * layer_frac) if has_fact else layer_frac
+            _emit_encode(
+                start_w + weight * prog,
+                done_l,
+                total_l,
+                f"Scene {s_num}/{total_scenes} ({lbl}): Encoding layer {done_l}/{total_l}",
+            )
+
+        scene_cbs = (
+            _SceneEncodeCallbacks(
+                on_factorize=_on_factorize if emit_factorize else None,
+                on_layer=_on_layer,
+            )
+            if monitor is not None
+            else None
+        )
+        bundle = _factorize_and_encode_scene(
+            s_idx, s_input, pre_scan, cfg, callbacks=scene_cbs
+        )
+        scene_pairs[s_idx] = (s_input, None)
+        writer.add_scene(s_idx, bundle)
+        completed_work += s_weight
+        completed_scenes += 1
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     try:
@@ -1270,16 +1346,18 @@ def pack_inputs(
             scene_count=len(scene_pairs),
             window_size=_STREAM_ZIP_SCENE_WINDOW,
         ) as writer:
-            if len(small_idxs) > 1 and workers > 1:
-                pool_workers = (
-                    min(8, workers, len(small_idxs))
-                    if (
-                        (cfg.codec == "zstd-filtered" and cfg.compression_level >= 10)
-                        or cfg.codec == "jxl-lossless"
-                    )
-                    else min(workers, len(small_idxs))
+            if prioritize_scene_zero:
+                _encode_single_scene_streaming(
+                    writer,
+                    0,
+                    emit_factorize=len(scene_pairs[0][0].images) > 2,
                 )
-                nested_cfg = replace(cfg, zstd_workers=1, max_workers=1)
+
+            if len(small_idxs) > 1 and total_workers > 1:
+                pool_workers, nested_threads = _resolve_encode_worker_budget(
+                    cfg, len(small_idxs)
+                )
+                nested_cfg = replace(cfg, zstd_workers=nested_threads, max_workers=1)
                 small_total = len(small_idxs)
                 small_done = 0
                 _emit_encode(
@@ -1339,104 +1417,14 @@ def pack_inputs(
                                 in_flight[next_fut] = next_idx
             else:
                 for s_idx in small_idxs:
-                    if monitor is not None:
-                        monitor.check_cancelled()
-                    s_input, pre_scan = scene_pairs[s_idx]
-                    s_weight = len(s_input.images)
-                    scene_num = completed_scenes + 1
-                    base_work = float(completed_work)
-
-                    def _on_small_layer(
-                        done_l: int,
-                        total_l: int,
-                        lbl: str = s_input.label,
-                        s_num: int = scene_num,
-                        weight: int = s_weight,
-                        start_w: float = base_work,
-                    ) -> None:
-                        _emit_encode(
-                            start_w + weight * (done_l / max(1, total_l)),
-                            done_l,
-                            total_l,
-                            f"Scene {s_num}/{total_scenes} ({lbl}): Encoding layer {done_l}/{total_l}",
-                        )
-
-                    small_cbs = (
-                        _SceneEncodeCallbacks(on_layer=_on_small_layer)
-                        if monitor is not None
-                        else None
+                    _encode_single_scene_streaming(
+                        writer, s_idx, emit_factorize=False
                     )
-                    bundle = _factorize_and_encode_scene(
-                        s_idx, s_input, pre_scan, cfg, callbacks=small_cbs
-                    )
-                    scene_pairs[s_idx] = (s_input, None)
-                    writer.add_scene(s_idx, bundle)
-                    completed_work += s_weight
-                    completed_scenes += 1
 
             for s_idx in large_idxs:
-                if monitor is not None:
-                    monitor.check_cancelled()
-                s_input, pre_scan = scene_pairs[s_idx]
-                s_weight = len(s_input.images)
-                scene_num = completed_scenes + 1
-                base_work = float(completed_work)
-                last_fact_pct = -1
-
-                def _on_factorize(
-                    frac: float,
-                    lbl: str = s_input.label,
-                    s_num: int = scene_num,
-                    weight: int = s_weight,
-                    start_w: float = base_work,
-                ) -> None:
-                    nonlocal last_fact_pct
-                    if monitor is None:
-                        return
-                    monitor.check_cancelled()
-                    clamped = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
-                    pct = int(clamped * 100)
-                    if pct <= last_fact_pct:
-                        return
-                    last_fact_pct = pct
-                    _emit_encode(
-                        start_w + weight * (0.3 * clamped),
-                        pct,
-                        100,
-                        f"Scene {s_num}/{total_scenes} ({lbl}): Factorizing {weight} variants",
-                        step_is_percent=True,
-                    )
-
-                def _on_layer(
-                    done_l: int,
-                    total_l: int,
-                    lbl: str = s_input.label,
-                    s_num: int = scene_num,
-                    weight: int = s_weight,
-                    start_w: float = base_work,
-                ) -> None:
-                    _emit_encode(
-                        start_w + weight * (0.3 + 0.7 * (done_l / max(1, total_l))),
-                        done_l,
-                        total_l,
-                        f"Scene {s_num}/{total_scenes} ({lbl}): Encoding layer {done_l}/{total_l}",
-                    )
-
-                scene_cbs = (
-                    _SceneEncodeCallbacks(
-                        on_factorize=_on_factorize,
-                        on_layer=_on_layer,
-                    )
-                    if monitor is not None
-                    else None
+                _encode_single_scene_streaming(
+                    writer, s_idx, emit_factorize=True
                 )
-                bundle = _factorize_and_encode_scene(
-                    s_idx, s_input, pre_scan, cfg, callbacks=scene_cbs
-                )
-                scene_pairs[s_idx] = (s_input, None)
-                writer.add_scene(s_idx, bundle)
-                completed_work += s_weight
-                completed_scenes += 1
 
             if monitor is not None:
                 monitor.emit(
@@ -2067,37 +2055,54 @@ def _factorize_and_encode_scene(
     )
 
 
+def _resolve_encode_worker_budget(
+    config: PackConfig, task_count: int
+) -> tuple[int, int]:
+    """Split available CPU threads between concurrent tasks and per-task codec workers.
+
+    Caps concurrent high-level Zstd (level >= 10) and JXL tasks at 8 to bound peak
+    encoder RAM, while distributing remaining CPU threads to each task's internal
+    codec worker pool so high-core CPUs stay saturated on large canvases.
+    """
+    total_workers = (
+        config.max_workers
+        if config.max_workers is not None
+        else max(1, min(16, os.cpu_count() or 1))
+    )
+    high_mem_codec = (
+        config.codec == "zstd-filtered" and config.compression_level >= 10
+    ) or config.codec == "jxl-lossless"
+    pool_cap = 8 if high_mem_codec else total_workers
+    pool_workers = max(1, min(pool_cap, total_workers, max(1, task_count)))
+    nested_threads = max(1, total_workers // pool_workers)
+    return pool_workers, nested_threads
+
+
 def _encode_scene_layers(
     scene: FactorizedScene,
     config: PackConfig,
     on_layer: Callable[[int, int], None] | None = None,
 ) -> tuple[_EncodedLayerResult, list[_EncodedLayerResult]]:
-    workers = (
-        config.max_workers
-        if config.max_workers is not None
-        else max(1, min(12, os.cpu_count() or 1))
-    )
     all_patches: list[RawLayerPatch] = [scene.base_patch, *scene.delta_patches]
     total_layers = len(all_patches)
-    use_pool = total_layers > 1 and workers > 1
-    pool_workers = (
-        min(8, workers, total_layers)
-        if (
-            (config.codec == "zstd-filtered" and config.compression_level >= 10)
-            or config.codec == "jxl-lossless"
+    pool_workers, nested_threads = _resolve_encode_worker_budget(config, total_layers)
+    use_pool = total_layers > 1 and pool_workers > 1
+    if use_pool:
+        layer_zstd_workers = (
+            min(config.zstd_workers, nested_threads)
+            if config.zstd_workers > 0
+            else nested_threads
         )
-        else min(workers, total_layers)
-    )
+        jxl_threads = nested_threads
+    else:
+        layer_zstd_workers = config.zstd_workers
+        jxl_threads = config.zstd_workers if config.zstd_workers > 0 else 0
     zstd_opts = ZstfEncodeOptions(
         level=config.compression_level,
-        workers=1 if use_pool else config.zstd_workers,
+        workers=layer_zstd_workers,
     )
     png_level = max(0, min(9, config.compression_level))
     jxl_effort = resolved_jxl_effort(config.compression_level)
-    if use_pool:
-        jxl_threads = max(1, workers // max(1, pool_workers))
-    else:
-        jxl_threads = config.zstd_workers if config.zstd_workers > 0 else 0
 
     def _encode_one(patch: RawLayerPatch) -> _EncodedLayerResult:
         if config.codec == "zstd-filtered":
