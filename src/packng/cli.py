@@ -214,8 +214,8 @@ def _add_pack_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--level",
         type=int,
-        default=12,
-        help="Compression level (Zstd 1-22, PNG 0-9, or JXL effort 1-9; default: 12/6/7).",
+        default=16,
+        help="Compression level (Zstd 1-22, PNG 0-9, or JXL effort 1-9; default: 16/6/7).",
     )
     parser.add_argument(
         "--no-auto-split-scenes",

@@ -176,7 +176,7 @@ class PackFolderDialog(QDialog):
 
         adv_note = QLabel(
             "Under most situations these settings should not be changed. "
-            "Default Zstd-Filtered (Level 12) with duplicate curation and "
+            "Default Zstd-Filtered (Level 16) with duplicate curation and "
             "SHA-256 verification is recommended.",
             self._advanced_panel,
         )
@@ -197,7 +197,7 @@ class PackFolderDialog(QDialog):
 
         self._level_spin = QSpinBox(comp_group)
         self._level_spin.setRange(1, 22)
-        self._level_spin.setValue(12)
+        self._level_spin.setValue(16)
         comp_form.addRow("Compression Level:", self._level_spin)
         adv_panel_layout.addWidget(comp_group)
 
@@ -362,7 +362,7 @@ class PackFolderDialog(QDialog):
             self._level_spin.setValue(7)
         else:
             self._level_spin.setRange(1, 22)
-            self._level_spin.setValue(12)
+            self._level_spin.setValue(16)
 
     def _on_auto_split_toggled(self, checked: bool) -> None:
         self._diff_thr_spin.setEnabled(checked)

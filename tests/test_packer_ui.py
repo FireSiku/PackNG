@@ -177,7 +177,7 @@ def test_pack_folder_dialog_cli_parity_and_codec_switching(
 
         default_cfg = dlg.build_config()
         assert default_cfg.codec == "zstd-filtered"
-        assert default_cfg.compression_level == 12
+        assert default_cfg.compression_level == 16
         assert default_cfg.ram_budget_bytes == 4096 * 1024 * 1024
         assert default_cfg.dedupe_exact is True
         assert default_cfg.dedupe_lower_res is True

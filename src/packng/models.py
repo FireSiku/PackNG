@@ -530,7 +530,7 @@ class PackConfig:
     """Configuration options controlling scene splitting, factorization, and codecs."""
 
     codec: CodecName = "zstd-filtered"
-    compression_level: int = 12
+    compression_level: int = 16
     zstd_workers: int = 0
     auto_split_scenes: bool = True
     split_subfolders: bool = False

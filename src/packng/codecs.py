@@ -41,7 +41,7 @@ JXL_LARGE_LAYER_AREA: int = 1_000_000
 class ZstfEncodeOptions:
     """Encoding options for the ZSTF lossless payload codec."""
 
-    level: int = 12
+    level: int = 16
     workers: int = 0
     predictor: int = PRED_SUB
     use_rct: bool = True
@@ -494,7 +494,7 @@ def decode_png_layer(
 def resolved_jxl_effort(level: int) -> int:
     """Resolve a PackConfig compression_level into a valid JPEG XL effort (1-9).
 
-    Values above 9 (such as the Zstd default 12) map to libjxl's standard default
+    Values above 9 (such as the Zstd default 16) map to libjxl's standard default
     effort 7 to avoid inadvertently triggering slow effort-9 encoding.
 
     Args:
