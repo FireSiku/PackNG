@@ -25,7 +25,9 @@ class _FakeRegKey:
 
 def _make_fake_winreg(store: dict[str, dict[str, str]]) -> SimpleNamespace:
     def create_key(_root: int, subkey: str) -> _FakeRegKey:
-        store.setdefault(subkey, {})
+        parts = subkey.split("\\")
+        for idx in range(1, len(parts) + 1):
+            store.setdefault("\\".join(parts[:idx]), {})
         return _FakeRegKey(subkey, store)
 
     def open_key(_root: int, subkey: str) -> _FakeRegKey:
@@ -44,6 +46,9 @@ def _make_fake_winreg(store: dict[str, dict[str, str]]) -> SimpleNamespace:
     def delete_key(_root: int, subkey: str) -> None:
         if subkey not in store:
             raise FileNotFoundError(subkey)
+        prefix = f"{subkey}\\"
+        if any(existing.startswith(prefix) for existing in store):
+            raise OSError(f"Cannot delete non-empty key: {subkey}")
         del store[subkey]
 
     return SimpleNamespace(
@@ -85,10 +90,22 @@ def test_register_check_and_unregister_association_with_mocked_winreg(
     platform_assoc.register_packng_association(r"C:\Python313\python.exe")
     assert platform_assoc.is_packng_associated() is True
     assert store[r"Software\Classes\.packng"][""] == "PackNG.Archive"
+    ext_thumb_key = (
+        r"Software\Classes\.packng\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}"
+    )
+    prog_thumb_key = (
+        r"Software\Classes\PackNG.Archive\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}"
+    )
+    expected_clsid = "{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}"
+    assert store[ext_thumb_key][""] == expected_clsid
+    assert store[prog_thumb_key][""] == expected_clsid
 
     platform_assoc.unregister_packng_association()
     assert platform_assoc.is_packng_associated() is False
     assert r"Software\Classes\.packng" not in store
+    assert r"Software\Classes\PackNG.Archive" not in store
+    assert ext_thumb_key not in store
+    assert prog_thumb_key not in store
 
 
 def test_non_windows_raises_clean_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,3 +153,58 @@ def test_register_and_check_frozen_association_with_mocked_winreg(
         r'"C:\Windows\notepad.exe" "%1"'
     )
     assert platform_assoc.is_packng_associated() is False
+
+
+def test_missing_thumbnail_shellex_reports_not_associated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store: dict[str, dict[str, str]] = {}
+    fake_winreg = _make_fake_winreg(store)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+    monkeypatch.setattr(platform_assoc, "_notify_shell_assoc_changed", lambda: None)
+
+    platform_assoc.register_packng_association(r"C:\Python313\python.exe")
+    assert platform_assoc.is_packng_associated() is True
+
+    del store[
+        r"Software\Classes\.packng\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}"
+    ]
+    assert platform_assoc.is_packng_associated() is False
+
+
+def test_notify_file_updated_windows_and_non_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    outputs_root: Path,
+) -> None:
+    target = outputs_root / "notify_sample.packng"
+    calls: list[tuple[int, int, str, object]] = []
+
+    class _FakeShell32:
+        def SHChangeNotify(
+            self,
+            event_id: int,
+            flags: int,
+            item1: object,
+            item2: object,
+        ) -> None:
+            value = getattr(item1, "value", "")
+            calls.append((event_id, flags, str(value), item2))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    platform_assoc.notify_file_updated(target)
+    assert calls == []
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        platform_assoc.ctypes,
+        "windll",
+        SimpleNamespace(shell32=_FakeShell32()),
+        raising=False,
+    )
+    platform_assoc.notify_file_updated(target)
+    assert len(calls) == 1
+    assert calls[0][0] == 0x00002000
+    assert calls[0][1] == 0x0005
+    assert calls[0][2] == str(target.resolve())
+    assert calls[0][3] is None

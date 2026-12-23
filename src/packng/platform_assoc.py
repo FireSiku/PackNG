@@ -12,8 +12,12 @@ logger = logging.getLogger(__name__)
 _EXTENSION: str = ".packng"
 _PROG_ID: str = "PackNG.Archive"
 _FILE_DESC: str = "PackNG Layered Image Archive"
+_THUMBNAIL_PROVIDER_IID: str = "{E357FCCD-A995-4576-B01F-234630154E96}"
+_WINDOWS_PHOTO_THUMB_CLSID: str = "{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}"
 _SHCNE_ASSOCCHANGED: int = 0x08000000
+_SHCNE_UPDATEITEM: int = 0x00002000
 _SHCNF_IDLIST: int = 0x0000
+_SHCNF_PATHW: int = 0x0005
 
 
 def is_association_supported() -> bool:
@@ -63,8 +67,15 @@ def _is_valid_viewer_command(command: str) -> bool:
     return "packng" in cmd_lower and ".exe" in cmd_lower
 
 
+def _thumbnail_shellex_keys() -> tuple[str, str]:
+    return (
+        rf"Software\Classes\{_EXTENSION}\ShellEx\{_THUMBNAIL_PROVIDER_IID}",
+        rf"Software\Classes\{_PROG_ID}\ShellEx\{_THUMBNAIL_PROVIDER_IID}",
+    )
+
+
 def is_packng_associated() -> bool:
-    """Return True if .packng is currently associated with PackNG.Archive in HKCU."""
+    """Return True if .packng is associated with PackNG.Archive and Explorer thumbnails."""
     if not is_association_supported():
         return False
     import winreg
@@ -81,7 +92,15 @@ def is_packng_associated() -> bool:
             rf"Software\Classes\{_PROG_ID}\shell\open\command",
         ) as cmd_key:
             command, _ = winreg.QueryValueEx(cmd_key, "")
-        return _is_valid_viewer_command(str(command))
+        if not _is_valid_viewer_command(str(command)):
+            return False
+        expected_clsid = _WINDOWS_PHOTO_THUMB_CLSID.lower()
+        for shellex_key in _thumbnail_shellex_keys():
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, shellex_key) as thumb_key:
+                handler_clsid, _ = winreg.QueryValueEx(thumb_key, "")
+            if str(handler_clsid).lower() != expected_clsid:
+                return False
+        return True
     except OSError:
         return False
 
@@ -91,7 +110,7 @@ def register_packng_association(
     *,
     frozen: bool | None = None,
 ) -> None:
-    """Register .packng file association for the current Windows user (HKCU).
+    """Register .packng viewer open command and Explorer thumbnail handler in HKCU.
 
     Args:
         executable: Optional viewer executable or Python interpreter override.
@@ -122,11 +141,17 @@ def register_packng_association(
     ) as cmd_key:
         winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, command)
 
+    for shellex_key in _thumbnail_shellex_keys():
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shellex_key) as thumb_key:
+            winreg.SetValueEx(
+                thumb_key, "", 0, winreg.REG_SZ, _WINDOWS_PHOTO_THUMB_CLSID
+            )
+
     _notify_shell_assoc_changed()
 
 
 def unregister_packng_association() -> None:
-    """Remove per-user .packng file association keys from HKCU on Windows.
+    """Remove per-user .packng file association and thumbnail keys from HKCU on Windows.
 
     Raises:
         RuntimeError: If invoked on a non-Windows platform.
@@ -136,10 +161,14 @@ def unregister_packng_association() -> None:
     import winreg
 
     subkeys = [
+        rf"Software\Classes\{_PROG_ID}\ShellEx\{_THUMBNAIL_PROVIDER_IID}",
+        rf"Software\Classes\{_PROG_ID}\ShellEx",
         rf"Software\Classes\{_PROG_ID}\shell\open\command",
         rf"Software\Classes\{_PROG_ID}\shell\open",
         rf"Software\Classes\{_PROG_ID}\shell",
         rf"Software\Classes\{_PROG_ID}",
+        rf"Software\Classes\{_EXTENSION}\ShellEx\{_THUMBNAIL_PROVIDER_IID}",
+        rf"Software\Classes\{_EXTENSION}\ShellEx",
         rf"Software\Classes\{_EXTENSION}",
     ]
     for subkey in subkeys:
@@ -151,6 +180,26 @@ def unregister_packng_association() -> None:
             logger.warning("Could not remove registry key %s: %s", subkey, exc)
 
     _notify_shell_assoc_changed()
+
+
+def notify_file_updated(path: Path) -> None:
+    """Notify Windows Explorer that a file changed so its cached thumbnail refreshes.
+
+    Args:
+        path: Path to the updated file.
+    """
+    if not is_association_supported():
+        return
+    try:
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+        shell32.SHChangeNotify(
+            _SHCNE_UPDATEITEM,
+            _SHCNF_PATHW,
+            ctypes.c_wchar_p(str(path.resolve())),
+            None,
+        )
+    except (AttributeError, OSError) as exc:
+        logger.warning("SHChangeNotify item update failed for %s: %s", path, exc)
 
 
 def _notify_shell_assoc_changed() -> None:
