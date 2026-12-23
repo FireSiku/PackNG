@@ -85,6 +85,11 @@ _MAX_OCCLUSION_EVIDENCE_KEYS: int = 50_000
 _OCCLUSION_NOISE_MIN_COUNT: int = 4
 _MIN_SINGLETON_OCCLUSION_PX: int = 16
 _MAX_SING_OCCLUSION_RATIO: float = 1.25
+_STORY_MIN_RESIDUAL_PX: int = 1_024
+_STORY_MIN_CANVAS_RATIO: float = 0.02
+_STORY_BIMODAL_RATIO: int = 4
+_STORY_OVERLAP_MAX_RATIO: float = 0.25
+STORY_GROUP_LABEL: str = "Story / Overlay"
 _ItemT = TypeVar("_ItemT")
 _ResT = TypeVar("_ResT")
 
@@ -1342,11 +1347,22 @@ def factorize_scene(
         support_variants=all_var_tuple,
     )
 
+    control_mask_counts = dict(decomp.mask_counts)
+    patch_resid_px: dict[int, int] = defaultdict(int)
+    for patch in delta_patches:
+        if patch.role in ("residual", "fixup") and len(patch.support_variants) == 1:
+            patch_resid_px[patch.support_variants[0]] += patch.pixel_count
+    for var_idx, px_cnt in patch_resid_px.items():
+        bit = 1 << var_idx
+        if px_cnt > control_mask_counts.get(bit, 0):
+            control_mask_counts[bit] = px_cnt
+
     controls = infer_scene_controls(
         num_variants=num_variants,
-        mask_counts=decomp.mask_counts,
+        mask_counts=control_mask_counts,
         mask_bboxes=mask_bboxes,
         relative_paths=[v.relative_path for v in scan.variants],
+        canvas_area=width * height,
     )
     if on_progress is not None:
         on_progress(1.0)
@@ -1368,17 +1384,20 @@ def infer_scene_controls(
     mask_counts: dict[int, int],
     mask_bboxes: dict[int, BBox],
     relative_paths: list[str],
+    canvas_area: int | None = None,
 ) -> list[ControlGroup]:
     """Infer mutually exclusive radio groups and toggles from pixel support bitmasks.
 
-    Purely driven by pixel co-occurrence; uses relative_paths only for cosmetic
-    label hints when distinctive tokens exist.
+    Purely driven by pixel co-occurrence; uses relative_paths for optional cosmetic
+    auto-labeling and chronological ordering of detected massive-residual story pages.
 
     Args:
         num_variants: Total number of variants in the scene.
         mask_counts: Mapping from support bitmask int to pixel count.
         mask_bboxes: Bounding box per major support bitmask for preview swatches.
         relative_paths: Original relative paths for optional cosmetic auto-labeling.
+        canvas_area: Optional full canvas pixel area (width * height) used to scale
+            massive-residual story detection thresholds.
 
     Returns:
         Ordered list of inferred ControlGroup objects.
@@ -1387,34 +1406,63 @@ def infer_scene_controls(
         return []
 
     all_mask = (1 << num_variants) - 1
-    work_counts: dict[int, int] = mask_counts
-    work_bboxes: dict[int, BBox] = mask_bboxes
+    story_vars = _detect_story_residual_variants(
+        num_variants, mask_counts, mask_bboxes, canvas_area
+    )
+    story_group: ControlGroup | None = None
+    variant_sigs: list[tuple[int, ...]] = [() for _ in range(num_variants)]
+    distinct_sigs = 1
+    anchor_bit = 1
+    base_counts: dict[int, int] = mask_counts
+    base_bboxes: dict[int, BBox] = mask_bboxes
+
+    if story_vars:
+        story_mask = 0
+        for v_idx in story_vars:
+            story_mask |= 1 << v_idx
+        clean_mask = all_mask & ~story_mask
+        if clean_mask != 0:
+            anchor_bit = clean_mask & -clean_mask
+        story_group, story_opt_masks = _build_story_control_group(
+            story_vars, clean_mask, mask_bboxes, relative_paths
+        )
+        variant_sigs, distinct_sigs = _extend_variant_signatures(
+            variant_sigs, story_opt_masks
+        )
+        if distinct_sigs >= num_variants:
+            return [story_group]
+        base_counts, base_bboxes = _filter_residual_overlap_masks(
+            num_variants, story_mask, mask_counts, mask_bboxes
+        )
+
+    work_counts: dict[int, int] = base_counts
+    work_bboxes: dict[int, BBox] = base_bboxes
     split_toggles: list[int] = []
     atomic: list[int] = []
 
-    dom_info = _detect_dominant_binary_split(num_variants, mask_counts, mask_bboxes)
+    dom_info = _detect_dominant_binary_split(num_variants, base_counts, base_bboxes)
     if dom_info is not None:
         dom_mask, total_shared = dom_info
-        sub_shared = total_shared - mask_counts.get(dom_mask, 0)
+        sub_shared = total_shared - base_counts.get(dom_mask, 0)
         sub_min_px = max(16, int(sub_shared * 0.001))
         sub_raw = sorted(
             (
                 mask
-                for mask in mask_bboxes
+                for mask in base_bboxes
                 if mask != dom_mask
                 and 2 <= mask.bit_count() < num_variants
-                and mask_counts.get(mask, 0) >= sub_min_px
+                and base_counts.get(mask, 0) >= sub_min_px
             ),
-            key=lambda m: mask_counts.get(m, 0),
+            key=lambda m: base_counts.get(m, 0),
             reverse=True,
         )
         if sub_raw:
-            sub_atomic = _filter_composite_masks(sub_raw, mask_counts) or sub_raw
+            sub_atomic = _filter_composite_masks(sub_raw, base_counts) or sub_raw
             unified = _unify_global_split_twins(
                 dom_mask,
                 all_mask,
                 sub_atomic,
-                _ControlContext(mask_counts, mask_bboxes, relative_paths),
+                _ControlContext(base_counts, base_bboxes, relative_paths),
             )
             if unified is not None:
                 atomic, work_counts, work_bboxes = unified
@@ -1422,26 +1470,28 @@ def infer_scene_controls(
 
     if not split_toggles:
         shared_total = sum(
-            mask_counts.get(mask, 0)
-            for mask in mask_bboxes
+            base_counts.get(mask, 0)
+            for mask in base_bboxes
             if 2 <= mask.bit_count() < num_variants
         )
         min_trait_px = max(16, int(shared_total * 0.001))
 
         raw_candidates = [
             mask
-            for mask in mask_bboxes
+            for mask in base_bboxes
             if 2 <= mask.bit_count() < num_variants
-            and mask_counts.get(mask, 0) >= min_trait_px
+            and base_counts.get(mask, 0) >= min_trait_px
         ]
         if not raw_candidates:
+            if story_group is not None:
+                return [story_group]
             return _build_small_scene_radio_fallback(
                 num_variants, mask_bboxes, relative_paths
             )
 
-        raw_candidates.sort(key=lambda m: mask_counts.get(m, 0), reverse=True)
+        raw_candidates.sort(key=lambda m: base_counts.get(m, 0), reverse=True)
 
-        atomic = _filter_composite_masks(raw_candidates, mask_counts)
+        atomic = _filter_composite_masks(raw_candidates, base_counts)
         if not atomic:
             atomic = raw_candidates
 
@@ -1483,14 +1533,17 @@ def infer_scene_controls(
 
     used_masks: set[int] = set()
     used_partitions: set[tuple[int, ...]] = set()
-    variant_sigs: list[tuple[int, ...]] = [() for _ in range(num_variants)]
-    distinct_sigs = 1
     groups: list[ControlGroup] = []
     group_remainders: dict[str, int] = {}
 
+    def _option_sort_key(mask: int) -> tuple[int, int]:
+        return (0 if (mask & anchor_bit) else 1, _lowest_bit(mask))
+
     for mask in split_toggles:
         complement = all_mask & ~mask
-        option_masks = [mask, complement] if (mask & 1) else [complement, mask]
+        option_masks = (
+            [mask, complement] if (mask & anchor_bit) else [complement, mask]
+        )
         partition_key = tuple(sorted(option_masks))
         new_sigs, new_distinct = _extend_variant_signatures(
             variant_sigs, option_masks
@@ -1554,7 +1607,7 @@ def infer_scene_controls(
                 union_mask |= m
             remainder = all_mask & ~union_mask
             all_option_masks = ([remainder] if remainder != 0 else []) + avail
-            option_masks = sorted(all_option_masks, key=_lowest_bit)
+            option_masks = sorted(all_option_masks, key=_option_sort_key)
             partition_key = tuple(sorted(option_masks))
             if partition_key in used_partitions:
                 continue
@@ -1612,8 +1665,9 @@ def infer_scene_controls(
         if pop < 2 or pop >= num_variants:
             continue
         complement = all_mask & ~mask
-        # Anchor OFF (O00) to whichever half contains Variant 0 (bit 0)
-        option_masks = [mask, complement] if (mask & 1) else [complement, mask]
+        option_masks = (
+            [mask, complement] if (mask & anchor_bit) else [complement, mask]
+        )
         partition_key = tuple(sorted(option_masks))
         if partition_key in used_partitions:
             continue
@@ -1647,13 +1701,28 @@ def infer_scene_controls(
             )
         )
 
-    if not groups or (2 <= num_variants <= 4 and distinct_sigs < num_variants):
+    if not groups:
+        if story_group is not None:
+            return [story_group]
+        return _build_small_scene_radio_fallback(
+            num_variants, mask_bboxes, relative_paths
+        )
+
+    if story_group is None and 2 <= num_variants <= 4 and distinct_sigs < num_variants:
         return _build_small_scene_radio_fallback(
             num_variants, mask_bboxes, relative_paths
         )
 
     # Place mathematically dependent overlap-correction groups cleanly at the end
-    dep_ids = find_dependent_group_ids(num_variants, groups)
+    story_prefix = [
+        ControlGroup(
+            group_id="STORY_ROOT",
+            label=story_group.label,
+            kind=story_group.kind,
+            options=story_group.options,
+        )
+    ] if story_group is not None else []
+    dep_ids = find_dependent_group_ids(num_variants, story_prefix + groups)
     essential_out = [grp for grp in groups if grp.group_id not in dep_ids]
     dependent_out = [grp for grp in groups if grp.group_id in dep_ids]
 
@@ -1663,6 +1732,8 @@ def infer_scene_controls(
         mask_counts=work_counts,
         mask_bboxes=work_bboxes,
         relative_paths=relative_paths,
+        anchor_bit=anchor_bit,
+        fixed_groups=tuple(story_prefix),
     )
     essential_out = _absorb_remainder_refining_groups(
         num_variants,
@@ -1679,7 +1750,7 @@ def infer_scene_controls(
         ctrl_ctx,
     )
 
-    post_dep_ids = find_dependent_group_ids(num_variants, essential_out)
+    post_dep_ids = find_dependent_group_ids(num_variants, story_prefix + essential_out)
     if post_dep_ids:
         dependent_out = [
             grp for grp in essential_out if grp.group_id in post_dep_ids
@@ -1692,23 +1763,21 @@ def infer_scene_controls(
         g for g in essential_out if g.kind == "toggle"
     ]
 
-    if not dependent_out:
-        return [
-            ControlGroup(
-                group_id=f"G{idx:02d}",
-                label=f"Group {idx + 1}" if grp.kind == "radio" else f"Toggle {idx + 1}",
-                kind=grp.kind,
-                options=grp.options,
-            )
-            for idx, grp in enumerate(essential_out)
-        ]
-
     reordered: list[ControlGroup] = []
+    if story_group is not None:
+        reordered.append(
+            ControlGroup(
+                group_id="G00",
+                label=STORY_GROUP_LABEL,
+                kind="radio",
+                options=story_group.options,
+            )
+        )
     for idx, grp in enumerate(essential_out):
         lbl = f"Group {idx + 1}" if grp.kind == "radio" else f"Toggle {idx + 1}"
         reordered.append(
             ControlGroup(
-                group_id=f"G{idx:02d}",
+                group_id=f"G{len(reordered):02d}",
                 label=lbl,
                 kind=grp.kind,
                 options=grp.options,
@@ -4255,6 +4324,206 @@ def _is_spatially_coherent_clique(
     )
 
 
+def _detect_story_residual_variants(
+    num_variants: int,
+    mask_counts: dict[int, int],
+    mask_bboxes: dict[int, BBox],
+    canvas_area: int | None,
+) -> list[int]:
+    """Identify variants carrying massive single-frame story/overlay residuals."""
+    if num_variants < 4:
+        return []
+    eff_area = canvas_area if (canvas_area is not None and canvas_area > 0) else 0
+    if eff_area <= 0 and mask_bboxes:
+        union_box = _union_bboxes(list(mask_bboxes.values()))
+        eff_area = union_box.area if union_box is not None else 0
+    min_story_px = max(
+        _STORY_MIN_RESIDUAL_PX, int(eff_area * _STORY_MIN_CANVAS_RATIO)
+    )
+
+    raw_massive = [
+        v_idx
+        for v_idx in range(num_variants)
+        if (1 << v_idx) in mask_bboxes
+        and mask_counts.get(1 << v_idx, 0) >= min_story_px
+    ]
+    if len(raw_massive) < 2:
+        return []
+
+    if len(raw_massive) == num_variants:
+        return raw_massive if num_variants >= 5 else []
+
+    raw_set = set(raw_massive)
+    clean_res = sorted(
+        mask_counts.get(1 << v_idx, 0)
+        for v_idx in range(num_variants)
+        if v_idx not in raw_set
+    )
+    clean_med = clean_res[len(clean_res) // 2]
+    floor_px = max(min_story_px, clean_med * _STORY_BIMODAL_RATIO)
+    story_vars = [
+        v_idx
+        for v_idx in raw_massive
+        if mask_counts.get(1 << v_idx, 0) >= floor_px
+    ]
+    if len(story_vars) < 2:
+        return []
+
+    if num_variants < 5:
+        clean_count = num_variants - len(story_vars)
+        if clean_count < 2:
+            return []
+        story_mask = 0
+        for v_idx in story_vars:
+            story_mask |= 1 << v_idx
+        has_shared_clean = any(
+            2 <= m.bit_count() < num_variants and (m & ~story_mask) != 0
+            for m in mask_bboxes
+        )
+        if not has_shared_clean:
+            return []
+
+    return story_vars
+
+
+def _filter_residual_overlap_masks(
+    num_variants: int,
+    story_mask: int,
+    mask_counts: dict[int, int],
+    mask_bboxes: dict[int, BBox],
+) -> tuple[dict[int, int], dict[int, BBox]]:
+    """Drop accidental story-only overlap masks dwarfed by each member's residual."""
+    filt_counts = dict(mask_counts)
+    filt_bboxes = dict(mask_bboxes)
+    for mask in list(filt_bboxes):
+        if not (2 <= mask.bit_count() < num_variants):
+            continue
+        if (mask & story_mask) != mask:
+            continue
+        min_resid = min(
+            mask_counts.get(1 << v_idx, 0) for v_idx in _mask_to_tuple(mask)
+        )
+        if (
+            min_resid > 0
+            and mask_counts.get(mask, 0) < min_resid * _STORY_OVERLAP_MAX_RATIO
+        ):
+            filt_bboxes.pop(mask, None)
+            filt_counts.pop(mask, None)
+    return filt_counts, filt_bboxes
+
+
+def _infer_story_option_labels(
+    story_vars: list[int], relative_paths: list[str]
+) -> list[str]:
+    """Derive concise filename-ordered labels for Story / Overlay variants."""
+    paths = [Path(relative_paths[v_idx]) for v_idx in story_vars]
+    stems = [p.stem for p in paths]
+    token_lists = [
+        [tok for tok in _TOKEN_SPLIT_RE.split(stem) if tok] for stem in stems
+    ]
+
+    if len(token_lists) >= 2 and len({len(t) for t in token_lists}) == 1:
+        varying_pos = [
+            pos
+            for pos in range(len(token_lists[0]))
+            if len({toks[pos] for toks in token_lists}) > 1
+        ]
+        distinctive = [[toks[pos] for pos in varying_pos] for toks in token_lists]
+    else:
+        pref = 0
+        min_len = min((len(t) for t in token_lists), default=0)
+        while pref < min_len and len({t[pref] for t in token_lists}) == 1:
+            pref += 1
+        suff = 0
+        while (
+            suff < min_len - pref
+            and len({t[len(t) - 1 - suff] for t in token_lists}) == 1
+        ):
+            suff += 1
+        distinctive = [
+            toks[pref : len(toks) - suff if suff else len(toks)]
+            for toks in token_lists
+        ]
+
+    last_tokens = [rem[-1] if rem else stems[i] for i, rem in enumerate(distinctive)]
+    use_last_only = len(set(last_tokens)) == len(last_tokens)
+
+    raw_labels: list[str] = []
+    for idx, rem in enumerate(distinctive):
+        if use_last_only:
+            cand = last_tokens[idx]
+        elif rem:
+            cand = " ".join(rem[-2:])
+        else:
+            cand = stems[idx] or f"Page {idx + 1}"
+        raw_labels.append(cand)
+
+    counts: dict[str, int] = defaultdict(int)
+    for lbl in raw_labels:
+        counts[lbl] += 1
+
+    labels: list[str] = []
+    used: set[str] = set()
+    for idx, cand in enumerate(raw_labels):
+        if counts[cand] > 1:
+            parent_name = paths[idx].parent.name
+            if parent_name and parent_name not in (".", ""):
+                cand = f"{parent_name} {cand}"
+        if cand in used:
+            cand = f"{cand} ({idx + 1})"
+        used.add(cand)
+        labels.append(cand)
+    return labels
+
+
+def _build_story_control_group(
+    story_vars: list[int],
+    clean_mask: int,
+    mask_bboxes: dict[int, BBox],
+    relative_paths: list[str],
+) -> tuple[ControlGroup, list[int]]:
+    """Construct top-level Story / Overlay radio group ordered naturally by filename."""
+    ordered_vars = sorted(
+        story_vars, key=lambda v_idx: natural_sort_key(relative_paths[v_idx])
+    )
+    story_labels = _infer_story_option_labels(ordered_vars, relative_paths)
+
+    options: list[TraitOption] = []
+    option_masks: list[int] = []
+    if clean_mask != 0:
+        options.append(
+            TraitOption(
+                option_id="O00",
+                label="None",
+                support_variants=_mask_to_tuple(clean_mask),
+                preview_bbox=None,
+            )
+        )
+        option_masks.append(clean_mask)
+
+    for v_idx, lbl in zip(ordered_vars, story_labels):
+        bit = 1 << v_idx
+        options.append(
+            TraitOption(
+                option_id=f"O{len(options):02d}",
+                label=lbl,
+                support_variants=(v_idx,),
+                preview_bbox=mask_bboxes.get(bit),
+            )
+        )
+        option_masks.append(bit)
+
+    return (
+        ControlGroup(
+            group_id="G00",
+            label=STORY_GROUP_LABEL,
+            kind="radio",
+            options=tuple(options),
+        ),
+        option_masks,
+    )
+
+
 def _build_small_scene_radio_fallback(
     num_variants: int,
     mask_bboxes: dict[int, BBox],
@@ -4309,6 +4578,8 @@ class _ControlContext:
     mask_counts: dict[int, int]
     mask_bboxes: dict[int, BBox]
     relative_paths: list[str]
+    anchor_bit: int = 1
+    fixed_groups: tuple[ControlGroup, ...] = ()
 
 
 def _absorb_remainder_refining_groups(
@@ -4324,9 +4595,10 @@ def _absorb_remainder_refining_groups(
     mask_counts = ctx.mask_counts
     mask_bboxes = ctx.mask_bboxes
     relative_paths = ctx.relative_paths
+    fixed = list(ctx.fixed_groups)
     work = list(groups)
     active_rems = dict(rem_masks)
-    base_distinct = _count_group_signatures(num_variants, work)
+    base_distinct = _count_group_signatures(num_variants, fixed + work)
 
     absorbed = True
     while absorbed and len(work) >= 2:
@@ -4369,7 +4641,8 @@ def _absorb_remainder_refining_groups(
                     continue
 
                 new_masks = sorted(
-                    parts + [m for m in r_masks if m != rem_mask], key=_lowest_bit
+                    parts + [m for m in r_masks if m != rem_mask],
+                    key=lambda m: (0 if (m & ctx.anchor_bit) else 1, _lowest_bit(m)),
                 )
                 sibling_bbox = _union_bboxes(
                     [mask_bboxes[m] for m in new_masks if m in mask_bboxes]
@@ -4392,7 +4665,7 @@ def _absorb_remainder_refining_groups(
                     for idx, grp in enumerate(work)
                     if idx != s_idx
                 ]
-                if _count_group_signatures(num_variants, trial) == base_distinct:
+                if _count_group_signatures(num_variants, fixed + trial) == base_distinct:
                     work = trial
                     active_rems[r_grp.group_id] = max(parts, key=int.bit_count)
                     absorbed = True
@@ -4410,13 +4683,14 @@ def _collapse_base_seam_options(
     ctx: _ControlContext,
 ) -> list[ControlGroup]:
     """Merge small orthogonal-axis seam splits back into a single option."""
-    if len(groups) < 2:
+    fixed = list(ctx.fixed_groups)
+    if len(groups) + len(fixed) < 2 or not groups:
         return groups
     mask_counts = ctx.mask_counts
     mask_bboxes = ctx.mask_bboxes
     relative_paths = ctx.relative_paths
     work = list(groups)
-    base_distinct = _count_group_signatures(num_variants, work)
+    base_distinct = _count_group_signatures(num_variants, fixed + work)
 
     for g_idx, grp in enumerate(work):
         if grp.kind != "radio" or len(grp.options) < 3:
@@ -4425,6 +4699,9 @@ def _collapse_base_seam_options(
         rem_origin = rem_masks.get(grp.group_id, 0)
         opt_masks = [_tuple_to_mask(o.support_variants) for o in grp.options]
         other_groups_masks = [
+            [_tuple_to_mask(o.support_variants) for o in og.options]
+            for og in fixed
+        ] + [
             [_tuple_to_mask(o.support_variants) for o in og.options]
             for og_idx, og in enumerate(work)
             if og_idx != g_idx
@@ -4475,7 +4752,10 @@ def _collapse_base_seam_options(
                     merged = m_a | m_b
                     cand_masks = sorted(
                         [merged] + [m for m in opt_masks if m not in (m_a, m_b)],
-                        key=_lowest_bit,
+                        key=lambda m: (
+                            0 if (m & ctx.anchor_bit) else 1,
+                            _lowest_bit(m),
+                        ),
                     )
                     sibling_bbox = _union_bboxes(
                         [mask_bboxes[m] for m in cand_masks if m in mask_bboxes]
@@ -4495,7 +4775,10 @@ def _collapse_base_seam_options(
                     )
                     trial = list(work)
                     trial[g_idx] = cand_grp
-                    if _count_group_signatures(num_variants, trial) == base_distinct:
+                    if (
+                        _count_group_signatures(num_variants, fixed + trial)
+                        == base_distinct
+                    ):
                         work[g_idx] = cand_grp
                         grp = cand_grp
                         if rem_origin != 0 and (

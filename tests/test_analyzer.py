@@ -1592,3 +1592,244 @@ def test_pack_end_to_end_global_tinted_binary_toggle_factorizes_orthogonally(
                     assert res.matched_variant_index is not None
                     seen_variants.add(res.matched_variant_index)
         assert len(seen_variants) == 32
+
+
+def test_infer_scene_controls_story_overlay_group_filters_residual_overlaps() -> None:
+    """Mixed clean grid + massive-residual overlay frames form top Story / Overlay group."""
+    from packng.analyzer import STORY_GROUP_LABEL
+    from packng.models import infer_default_variant_index
+
+    # 12 variants: 0..3 are overlay pages (01_P1..04_P4) with massive unique residuals;
+    # 4..11 are a clean 2x2x2 geometric grid (4 base squares x 2 top bars).
+    num_variants = 12
+    canvas_area = 1_000_000
+    rels = [
+        "01_P1.png",
+        "02_P2.png",
+        "03_P3.png",
+        "04_P4.png",
+        "05_clean_01.png",
+        "06_clean_02.png",
+        "07_clean_03.png",
+        "08_clean_04.png",
+        "09_clean_05.png",
+        "10_clean_06.png",
+        "11_clean_07.png",
+        "12_clean_08.png",
+    ]
+    # Axis A (4 mutually exclusive bottom squares across clean + story frames)
+    sq_a0 = (1 << 0) | (1 << 4) | (1 << 5)
+    sq_a1 = (1 << 1) | (1 << 6) | (1 << 7)
+    sq_a2 = (1 << 2) | (1 << 8) | (1 << 9)
+    sq_a3 = (1 << 3) | (1 << 10) | (1 << 11)
+    # Axis B (2 top bar states across all 12)
+    bar_on = (1 << 1) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11)
+    # Accidental pairwise white-block overlaps solely between overlay frames (small vs residual)
+    bogus_01 = (1 << 0) | (1 << 1)
+    bogus_12 = (1 << 1) | (1 << 2)
+    bogus_23 = (1 << 2) | (1 << 3)
+    bogus_03 = (1 << 0) | (1 << 3)
+    # Also simulate an occlusion mask where story frame 0's overlay hides part of sq_a0
+    occ_a0_no0 = (1 << 4) | (1 << 5)
+
+    mask_counts: dict[int, int] = {
+        sq_a1: 120_000,
+        sq_a2: 120_000,
+        sq_a3: 120_000,
+        bar_on: 80_000,
+        bogus_01: 8_000,
+        bogus_12: 7_500,
+        bogus_23: 7_200,
+        bogus_03: 6_800,
+        occ_a0_no0: 15_000,
+    }
+    mask_bboxes: dict[int, BBox] = {
+        sq_a1: BBox(100, 500, 300, 400),
+        sq_a2: BBox(100, 500, 300, 400),
+        sq_a3: BBox(100, 500, 300, 400),
+        bar_on: BBox(200, 50, 400, 200),
+        bogus_01: BBox(10, 10, 900, 900),
+        bogus_12: BBox(10, 10, 900, 900),
+        bogus_23: BBox(10, 10, 900, 900),
+        bogus_03: BBox(10, 10, 900, 900),
+        occ_a0_no0: BBox(100, 500, 300, 400),
+    }
+    # Massive residuals on story frames 0..3 (8-10% of canvas), tiny residuals on clean 4..11
+    for v_idx in range(4):
+        mask_counts[1 << v_idx] = 85_000 + v_idx * 5_000
+        mask_bboxes[1 << v_idx] = BBox(20 * v_idx, 20, 600, 300)
+    for v_idx in range(4, 12):
+        mask_counts[1 << v_idx] = 150
+        mask_bboxes[1 << v_idx] = BBox(0, 0, 20, 20)
+
+    controls = infer_scene_controls(
+        num_variants=num_variants,
+        mask_counts=mask_counts,
+        mask_bboxes=mask_bboxes,
+        relative_paths=rels,
+        canvas_area=canvas_area,
+    )
+
+    assert controls[0].group_id == "G00"
+    assert controls[0].label == STORY_GROUP_LABEL
+    assert controls[0].kind == "radio"
+    assert [o.label for o in controls[0].options] == ["None", "P1", "P2", "P3", "P4"]
+    assert controls[0].options[0].support_variants == tuple(range(4, 12))
+    assert [o.support_variants for o in controls[0].options[1:]] == [
+        (0,),
+        (1,),
+        (2,),
+        (3,),
+    ]
+    assert find_dependent_group_ids(num_variants, controls) == frozenset()
+    assert [(c.kind, len(c.options)) for c in controls] == [
+        ("radio", 5),
+        ("radio", 4),
+        ("toggle", 2),
+    ]
+    # Default variant anchors cleanly onto the first clean (non-overlay) variant
+    assert infer_default_variant_index(tuple(controls), num_variants) == 4
+
+
+def test_infer_scene_controls_pure_story_sequence_uses_positional_filename_labels() -> None:
+    """All-story scenes produce a single filename-ordered Story / Overlay group."""
+    from packng.analyzer import STORY_GROUP_LABEL
+
+    num_variants = 6
+    canvas_area = 500_000
+    # Token '03' appears both in common prefix ('series_03') and page '03'
+    rels = [f"010{i}_series_03_page_{i + 1:02d}.png" for i in range(num_variants)]
+    mask_counts: dict[int, int] = {1 << i: 40_000 + i * 2_000 for i in range(num_variants)}
+    mask_bboxes: dict[int, BBox] = {
+        1 << i: BBox(10, 10, 400, 200) for i in range(num_variants)
+    }
+    # Add pairwise accidental overlaps between story pages
+    mask_counts[(1 << 0) | (1 << 2)] = 5_000
+    mask_bboxes[(1 << 0) | (1 << 2)] = BBox(10, 10, 400, 200)
+    mask_counts[(1 << 1) | (1 << 4)] = 4_500
+    mask_bboxes[(1 << 1) | (1 << 4)] = BBox(10, 10, 400, 200)
+
+    controls = infer_scene_controls(
+        num_variants=num_variants,
+        mask_counts=mask_counts,
+        mask_bboxes=mask_bboxes,
+        relative_paths=rels,
+        canvas_area=canvas_area,
+    )
+
+    assert len(controls) == 1
+    assert controls[0].group_id == "G00"
+    assert controls[0].label == STORY_GROUP_LABEL
+    assert [o.label for o in controls[0].options] == [
+        "01",
+        "02",
+        "03",
+        "04",
+        "05",
+        "06",
+    ]
+    assert [o.support_variants for o in controls[0].options] == [
+        (i,) for i in range(num_variants)
+    ]
+
+
+def test_infer_scene_controls_uniform_small_residuals_do_not_trigger_story_group() -> None:
+    """Normal combinatorial sets with uniform <2% lossy noise never emit Story / Overlay."""
+    from packng.analyzer import STORY_GROUP_LABEL
+
+    num_variants = 8
+    canvas_area = 1_000_000
+    rels = [f"grid_{i:02d}.jpg" for i in range(num_variants)]
+    a1 = 0b00001100
+    a2 = 0b00110000
+    a3 = 0b11000000
+    t1 = 0b10101010
+    mask_counts: dict[int, int] = {a1: 60_000, a2: 60_000, a3: 60_000, t1: 40_000}
+    mask_bboxes: dict[int, BBox] = {
+        a1: BBox(50, 200, 200, 300),
+        a2: BBox(50, 200, 200, 300),
+        a3: BBox(50, 200, 200, 300),
+        t1: BBox(50, 20, 200, 100),
+    }
+    for v_idx in range(num_variants):
+        mask_counts[1 << v_idx] = 12_000  # 1.2% uniform noise
+        mask_bboxes[1 << v_idx] = BBox(0, 0, 1000, 1000)
+
+    controls = infer_scene_controls(
+        num_variants=num_variants,
+        mask_counts=mask_counts,
+        mask_bboxes=mask_bboxes,
+        relative_paths=rels,
+        canvas_area=canvas_area,
+    )
+
+    assert all(c.label != STORY_GROUP_LABEL for c in controls)
+    assert [(c.kind, len(c.options)) for c in controls] == [
+        ("radio", 4),
+        ("toggle", 2),
+    ]
+
+
+def test_pack_end_to_end_story_overlay_blocks_factorize_cleanly(
+    outputs_root: Path,
+) -> None:
+    """End-to-end packing of clean geometric grid + overlapping white-box story pages."""
+    from packng.analyzer import STORY_GROUP_LABEL
+    from packng.archive import PackngArchive, pack_inputs
+    from packng.models import PackConfig
+
+    src_dir = outputs_root / "ds_story_overlay_geometric"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(4242)
+    base_bg = rng.integers(60, 180, size=(200, 200, 3), dtype=np.uint8)
+    sq_colors = [(200, 60, 60), (60, 190, 80), (60, 90, 210)]
+    bar_colors = [(210, 190, 50), (180, 70, 200)]
+
+    def _make_clean(sq_i: int, bar_i: int) -> np.ndarray:
+        frame = base_bg.copy()
+        frame[110:180, 40:160] = sq_colors[sq_i]
+        frame[20:55, 50:150] = bar_colors[bar_i]
+        return frame
+
+    # 3 story pages with large distinct white overlay blocks that slightly overlap pairwise
+    overlay_specs = [
+        ("01_P1.png", 0, 0, (4, 4, 52, 124)),
+        ("02_P2.png", 1, 1, (148, 4, 196, 124)),
+        ("03_P3.png", 2, 0, (4, 120, 160, 156)),
+    ]
+    for fname, sq_i, bar_i, (x0, y0, x1, y1) in overlay_specs:
+        frame = _make_clean(sq_i, bar_i)
+        frame[y0:y1, x0:x1] = (255, 255, 255)
+        # Distinct black stripe pattern per page inside each overlay block
+        stripe_y = y0 + 10 + sq_i * 6
+        frame[stripe_y : stripe_y + 8, x0 + 6 : x1 - 6] = (0, 0, 0)
+        Image.fromarray(frame, mode="RGB").save(src_dir / fname)
+
+    # 6 clean combinatorial frames (3 squares x 2 bars)
+    idx_num = 1
+    for sq_i in range(3):
+        for bar_i in range(2):
+            frame = _make_clean(sq_i, bar_i)
+            Image.fromarray(frame, mode="RGB").save(src_dir / f"10_clean_{idx_num:02d}.png")
+            idx_num += 1
+
+    arc_path = outputs_root / "story_overlay_geometric.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=32, verify_after_pack=True),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        assert arc.verify_all() == 9
+        scene = arc.manifest.scenes[0]
+        assert scene.controls[0].group_id == "G00"
+        assert scene.controls[0].label == STORY_GROUP_LABEL
+        assert [o.label for o in scene.controls[0].options] == ["None", "P1", "P2", "P3"]
+        assert find_dependent_group_ids(9, scene.controls) == frozenset()
+        assert [(c.kind, len(c.options)) for c in scene.controls] == [
+            ("radio", 4),
+            ("radio", 3),
+            ("toggle", 2),
+        ]
