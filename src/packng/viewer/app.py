@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -23,6 +23,7 @@ from PySide6.QtGui import (
     QIcon,
     QImage,
     QKeySequence,
+    QMouseEvent,
     QPainter,
     QPen,
     QPixmap,
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -65,6 +67,7 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
     QTabWidget,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -155,6 +158,20 @@ QGroupBox::title {
 QGroupBox#overlapGroup {
     border: 1px dashed #3d4350;
     color: #96a0b2;
+}
+QToolButton#collapseBtn {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0px;
+}
+QToolButton#collapseBtn:hover {
+    background-color: #353842;
+    border-color: #464b58;
+}
+QLabel#collapsedSummary {
+    color: #9bb4d8;
+    font-weight: 500;
 }
 QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
     background-color: #2b2d33;
@@ -423,6 +440,142 @@ class _ElidingCheckBox(_ElidingOptionMixin, QCheckBox):
     def __init__(self, text: str, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
         self._init_eliding(text)
+
+
+class _CollapsibleGroupBox(QGroupBox):
+    """QGroupBox whose body collapses to a single compact header showing the active value."""
+
+    toggled_collapse = Signal(bool)
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(title, parent)
+        self._collapsed: bool = False
+        self._summary_full_text: str = ""
+
+        outer = QVBoxLayout(self)
+        outer.setSpacing(6)
+        outer.setContentsMargins(8, 6, 8, 6)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(6)
+
+        self._toggle_btn = QToolButton(self)
+        self._toggle_btn.setObjectName("collapseBtn")
+        self._toggle_btn.setArrowType(Qt.ArrowType.DownArrow)
+        self._toggle_btn.setFixedSize(22, 22)
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.setToolTip("Collapse group")
+        self._toggle_btn.clicked.connect(self.toggle_collapsed)
+        header_row.addWidget(self._toggle_btn)
+
+        self._summary_label = QLabel("", self)
+        self._summary_label.setObjectName("collapsedSummary")
+        self._summary_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self._summary_label.setMinimumWidth(0)
+        self._summary_label.setVisible(False)
+        header_row.addWidget(self._summary_label, stretch=1)
+
+        self._header_actions = QWidget(self)
+        self._header_actions_layout = QHBoxLayout(self._header_actions)
+        self._header_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self._header_actions_layout.setSpacing(6)
+        self._header_actions.setVisible(False)
+        header_row.addWidget(self._header_actions)
+
+        self._header_stretch_spacer = QWidget(self)
+        self._header_stretch_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        header_row.addWidget(self._header_stretch_spacer, stretch=1)
+
+        outer.addLayout(header_row)
+
+        self._body = QWidget(self)
+        self._body_layout = QVBoxLayout(self._body)
+        self._body_layout.setContentsMargins(0, 0, 0, 0)
+        self._body_layout.setSpacing(6)
+        outer.addWidget(self._body)
+
+    @property
+    def body_layout(self) -> QVBoxLayout:
+        """Return the vertical layout inside the collapsible body container."""
+        return self._body_layout
+
+    @property
+    def toggle_button(self) -> QToolButton:
+        """Return the header collapse/expand arrow button."""
+        return self._toggle_btn
+
+    @property
+    def summary_text(self) -> str:
+        """Return the full active-selection summary shown when collapsed."""
+        return self._summary_full_text
+
+    def is_collapsed(self) -> bool:
+        """Return True if the group body is currently collapsed."""
+        return self._collapsed
+
+    def add_header_widget(self, widget: QWidget) -> None:
+        """Append an action widget (e.g. Rename, Up, Down) to the expanded header row."""
+        self._header_actions_layout.addWidget(widget)
+        self._header_actions.setVisible(not self._collapsed)
+
+    def set_summary_text(self, text: str) -> None:
+        """Update the active-selection summary text displayed while collapsed."""
+        self._summary_full_text = text
+        self._refresh_elided_summary()
+
+    def set_collapsed(self, collapsed: bool, *, emit_signal: bool = True) -> None:
+        """Set whether the group body is hidden and update header affordances."""
+        if self._collapsed == collapsed:
+            return
+        self._collapsed = collapsed
+        self._body.setVisible(not collapsed)
+        self._summary_label.setVisible(collapsed)
+        has_actions = self._header_actions_layout.count() > 0
+        self._header_actions.setVisible(has_actions and not collapsed)
+        self._header_stretch_spacer.setVisible(not collapsed)
+        self._toggle_btn.setArrowType(
+            Qt.ArrowType.RightArrow if collapsed else Qt.ArrowType.DownArrow
+        )
+        self._toggle_btn.setToolTip("Expand group" if collapsed else "Collapse group")
+        if collapsed:
+            self._refresh_elided_summary()
+        if emit_signal:
+            self.toggled_collapse.emit(collapsed)
+
+    def toggle_collapsed(self) -> None:
+        """Flip between collapsed and expanded states."""
+        self.set_collapsed(not self._collapsed)
+
+    def _refresh_elided_summary(self) -> None:
+        avail = max(40, self._summary_label.width() - 4)
+        fm = QFontMetrics(self._summary_label.font())
+        elided = fm.elidedText(
+            self._summary_full_text, Qt.TextElideMode.ElideRight, avail
+        )
+        self._summary_label.setText(elided)
+        self._summary_label.setToolTip(
+            self._summary_full_text if elided != self._summary_full_text else ""
+        )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self._collapsed:
+            self._refresh_elided_summary()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.position().y() <= 22.0
+        ):
+            self.toggle_collapsed()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class HighlightSettingsDialog(QDialog):
@@ -1175,6 +1328,9 @@ class PackngViewerWindow(QMainWindow):
         self._last_state: _DisplayedState | None = None
         self._selections: dict[str, str] = {}
         self._preferred_selections: dict[str, str] = {}
+        self._collapsed_groups: dict[int, set[str]] = {}
+        self._collapsible_boxes: dict[str, _CollapsibleGroupBox] = {}
+        self._toggles_section_groups: tuple[ControlGroup, ...] = ()
         self._dirty_labels: bool = False
         self._syncing_ui: bool = False
 
@@ -1419,6 +1575,7 @@ class PackngViewerWindow(QMainWindow):
         self._pending_active_layer_ids = ()
         self._variant_row_map = {}
         self._preferred_selections = {}
+        self._collapsed_groups = {}
         self._dirty_labels = False
         self._save_labels_btn.setEnabled(False)
         self._review_labels_btn.setEnabled(True)
@@ -1869,6 +2026,8 @@ class PackngViewerWindow(QMainWindow):
         vbox.setSpacing(10)
         self._group_widgets: dict[str, dict[str, _ElidingRadioButton]] = {}
         self._toggle_widgets: dict[str, _ElidingCheckBox] = {}
+        self._collapsible_boxes = {}
+        self._toggles_section_groups = ()
         self._button_groups: list[QButtonGroup] = []
         self._highlight_buttons = {}
 
@@ -1880,13 +2039,17 @@ class PackngViewerWindow(QMainWindow):
             hint.setWordWrap(True)
             vbox.addWidget(hint)
         else:
+            collapsed_keys = self._collapsed_groups.get(self._scene_idx, set())
             sections = group_essential_controls(essential)
             for sec_pos, section in enumerate(sections):
                 if section.kind == "toggles":
+                    sec_key = "__toggles__"
+                    self._toggles_section_groups = section.groups
                     box = self._build_toggles_section_box(
                         new_container, section.groups, sec_pos, len(sections)
                     )
                 else:
+                    sec_key = section.groups[0].group_id
                     box = self._build_control_group_box(
                         new_container,
                         section.groups[0],
@@ -1894,6 +2057,7 @@ class PackngViewerWindow(QMainWindow):
                         len(sections),
                         is_dependent=False,
                     )
+                self._register_collapsible_box(box, sec_key, sec_key in collapsed_keys)
                 vbox.addWidget(box)
 
             if dependent:
@@ -1907,11 +2071,81 @@ class PackngViewerWindow(QMainWindow):
                     box = self._build_control_group_box(
                         new_container, ctrl, d_pos, len(dependent), is_dependent=True
                     )
+                    self._register_collapsible_box(
+                        box, ctrl.group_id, ctrl.group_id in collapsed_keys
+                    )
                     vbox.addWidget(box)
 
         vbox.addStretch(1)
         self._controls_scroll.setWidget(new_container)
+        self._refresh_collapsed_summaries(scene)
         self._sync_highlight_button_states()
+
+    def _register_collapsible_box(
+        self, box: _CollapsibleGroupBox, section_key: str, is_collapsed: bool
+    ) -> None:
+        self._collapsible_boxes[section_key] = box
+        if is_collapsed:
+            box.set_collapsed(True, emit_signal=False)
+        box.toggled_collapse.connect(
+            lambda state, key=section_key: self._on_group_collapse_toggled(key, state)
+        )
+        btn = box.toggle_button
+        btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        btn.customContextMenuRequested.connect(
+            lambda pos, target=btn: self._show_collapse_context_menu(target, pos)
+        )
+
+    def _on_group_collapse_toggled(self, section_key: str, collapsed: bool) -> None:
+        scene_set = self._collapsed_groups.setdefault(self._scene_idx, set())
+        if collapsed:
+            scene_set.add(section_key)
+        else:
+            scene_set.discard(section_key)
+
+    def _set_all_groups_collapsed(self, collapsed: bool) -> None:
+        for box in self._collapsible_boxes.values():
+            box.set_collapsed(collapsed)
+
+    def _show_collapse_context_menu(self, anchor: QWidget, pos: QPoint) -> None:
+        menu = QMenu(self)
+        act_collapse_all = menu.addAction("Collapse All Groups")
+        act_expand_all = menu.addAction("Expand All Groups")
+        act_collapse_all.triggered.connect(
+            lambda _c=False: self._set_all_groups_collapsed(True)
+        )
+        act_expand_all.triggered.connect(
+            lambda _c=False: self._set_all_groups_collapsed(False)
+        )
+        menu.exec(anchor.mapToGlobal(pos))
+
+    def _refresh_collapsed_summaries(self, scene: SceneSpec) -> None:
+        for ctrl in scene.controls:
+            box = self._collapsible_boxes.get(ctrl.group_id)
+            if box is None:
+                continue
+            opt_id = self._selections.get(ctrl.group_id)
+            active_lbl = next(
+                (opt.label for opt in ctrl.options if opt.option_id == opt_id), ""
+            )
+            box.set_summary_text(f"Active: {active_lbl}" if active_lbl else "")
+
+        toggles_box = self._collapsible_boxes.get("__toggles__")
+        if toggles_box is not None and self._toggles_section_groups:
+            active_names = [
+                ctrl.options[1].label
+                for ctrl in self._toggles_section_groups
+                if len(ctrl.options) == 2
+                and self._selections.get(ctrl.group_id) == ctrl.options[1].option_id
+            ]
+            if not active_names:
+                toggles_box.set_summary_text("None active")
+            elif len(active_names) <= 2:
+                toggles_box.set_summary_text(f"Active: {', '.join(active_names)}")
+            else:
+                toggles_box.set_summary_text(
+                    f"{len(active_names)} / {len(self._toggles_section_groups)} active"
+                )
 
     def _build_toggles_section_box(
         self,
@@ -1919,15 +2153,13 @@ class PackngViewerWindow(QMainWindow):
         toggles: tuple[ControlGroup, ...],
         section_pos: int,
         section_total: int,
-    ) -> QGroupBox:
-        box = QGroupBox("On/Off Toggles", parent)
+    ) -> _CollapsibleGroupBox:
+        box = _CollapsibleGroupBox("On/Off Toggles", parent)
         box.setObjectName("onOffTogglesGroup")
         box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
-        box_layout = QVBoxLayout(box)
-        box_layout.setSpacing(6)
+        box_layout = box.body_layout
 
         if section_total > 1:
-            hdr_row = QHBoxLayout()
             btn_up = QPushButton("Up", box)
             btn_up.setEnabled(section_pos > 0)
             btn_up.clicked.connect(
@@ -1938,10 +2170,8 @@ class PackngViewerWindow(QMainWindow):
             btn_dn.clicked.connect(
                 lambda _chk=False, pos=section_pos: self._on_move_section(pos, 1)
             )
-            hdr_row.addWidget(btn_up)
-            hdr_row.addWidget(btn_dn)
-            hdr_row.addStretch(1)
-            box_layout.addLayout(hdr_row)
+            box.add_header_widget(btn_up)
+            box.add_header_widget(btn_dn)
 
         for ctrl in toggles:
             on_opt = ctrl.options[1]
@@ -1970,19 +2200,17 @@ class PackngViewerWindow(QMainWindow):
         position: int,
         group_total: int,
         is_dependent: bool,
-    ) -> QGroupBox:
+    ) -> _CollapsibleGroupBox:
         title = ctrl.label
         if is_dependent and "overlap" not in title.lower():
             title = f"Overlap Correction ({title})"
-        box = QGroupBox(title, parent)
+        box = _CollapsibleGroupBox(title, parent)
         box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         if is_dependent:
             box.setObjectName("overlapGroup")
-        box_layout = QVBoxLayout(box)
-        box_layout.setSpacing(6)
+        box_layout = box.body_layout
 
         if not is_dependent:
-            hdr_row = QHBoxLayout()
             btn_ren = QPushButton("Rename", box)
             btn_ren.clicked.connect(
                 lambda _chk=False, gid=ctrl.group_id: self._on_rename_group(gid)
@@ -1997,11 +2225,9 @@ class PackngViewerWindow(QMainWindow):
             btn_dn.clicked.connect(
                 lambda _chk=False, pos=position: self._on_move_section(pos, 1)
             )
-            hdr_row.addWidget(btn_ren)
-            hdr_row.addWidget(btn_up)
-            hdr_row.addWidget(btn_dn)
-            hdr_row.addStretch(1)
-            box_layout.addLayout(hdr_row)
+            box.add_header_widget(btn_ren)
+            box.add_header_widget(btn_up)
+            box.add_header_widget(btn_dn)
         else:
             note = QLabel("Automatically selected to resolve overlaps between groups above.")
             note.setWordWrap(True)
@@ -2273,6 +2499,7 @@ class PackngViewerWindow(QMainWindow):
                     )
                     if oid == opt_id:
                         rb.setChecked(True)
+        self._refresh_collapsed_summaries(scene)
         self._sync_variant_list_selection()
         if self._compositor.scene_count() > 1:
             self._minimap_list.sync_selection(self._scene_idx, state.variant_index)

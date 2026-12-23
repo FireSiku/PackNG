@@ -960,3 +960,69 @@ def test_viewer_set_current_view_as_archive_thumbnail_updates_preamble(
         assert updated_thumb.startswith(b"\x89PNG\r\n\x1a\n")
         assert updated_thumb != initial_thumb
     assert verify_archive(arc_path) == 12
+
+
+def test_viewer_collapsible_control_groups_show_live_summary_and_persist_rebuild(
+    combinatorial_dataset: Path,
+    outputs_root: Path,
+) -> None:
+    """Sidebar control groups collapse to a compact active-value header and survive rebuilds."""
+    app = _ensure_qapp()
+    arc_path = outputs_root / "viewer_collapsible_groups.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    win = PackngViewerWindow(initial_archive=arc_path, prompt_association=False)
+    try:
+        win.show()
+        app.processEvents()
+        assert win._compositor is not None
+        scene = win._compositor.get_scene(0)
+        radio_ctrl = next(c for c in scene.controls if c.kind == "radio")
+        toggle_ctrl = next(c for c in scene.controls if c.kind == "toggle")
+
+        radio_box = win._collapsible_boxes[radio_ctrl.group_id]
+        toggles_box = win._collapsible_boxes["__toggles__"]
+        assert radio_box.is_collapsed() is False
+        assert radio_box._body.isHidden() is False
+        assert radio_box.toggle_button.arrowType() == Qt.ArrowType.DownArrow
+
+        # Collapse the radio group: body hides, arrow rotates right, summary shows active option
+        radio_box.toggle_button.click()
+        app.processEvents()
+        assert radio_box.is_collapsed() is True
+        assert radio_box._body.isHidden() is True
+        assert radio_box._summary_label.isHidden() is False
+        assert radio_box.toggle_button.arrowType() == Qt.ArrowType.RightArrow
+        first_opt_id = win._selections[radio_ctrl.group_id]
+        first_opt_lbl = next(
+            o.label for o in radio_ctrl.options if o.option_id == first_opt_id
+        )
+        assert radio_box.summary_text == f"Active: {first_opt_lbl}"
+
+        # Changing selection updates the collapsed summary live
+        alt_opt = next(o for o in radio_ctrl.options if o.option_id != first_opt_id)
+        win._on_radio_clicked(radio_ctrl.group_id, alt_opt.option_id)
+        assert radio_box.summary_text == f"Active: {alt_opt.label}"
+
+        # Collapsing On/Off Toggles reports inactive vs active toggle labels live
+        toggles_box.set_collapsed(True)
+        assert toggles_box.summary_text == "None active"
+        win._on_toggle_clicked(toggle_ctrl.group_id, toggle_ctrl, True)
+        assert toggles_box.summary_text == f"Active: {toggle_ctrl.options[1].label}"
+
+        # Reordering sections rebuilds the sidebar while keeping collapsed groups collapsed
+        win._on_move_section(0, 1)
+        assert win._collapsible_boxes[radio_ctrl.group_id].is_collapsed() is True
+        assert win._collapsible_boxes["__toggles__"].is_collapsed() is True
+
+        # Collapse All / Expand All helper toggles every group box at once
+        win._set_all_groups_collapsed(False)
+        assert all(not b.is_collapsed() for b in win._collapsible_boxes.values())
+        win._set_all_groups_collapsed(True)
+        assert all(b.is_collapsed() for b in win._collapsible_boxes.values())
+    finally:
+        win.close()
