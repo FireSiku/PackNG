@@ -5,12 +5,13 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import (
     FIRST_COMPLETED,
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 
 from packng.io_image import (
     SUPPORTED_EXTENSIONS,
+    DiscoveredImage,
     compute_pixel_sha256,
     convert_canvas_to_export_mode,
     deduplicate_metadata,
@@ -69,6 +71,7 @@ from packng.models import (
     BatchItemResult,
     CanvasSpec,
     ControlGroup,
+    CuratedDuplicate,
     LayerSpec,
     PackConfig,
     PackProgress,
@@ -89,6 +92,32 @@ _PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC: bytes = b"\xff\xd8\xff"
 _LEGACY_THUMBNAIL_ENTRIES: tuple[str, ...] = ("thumbnail.jpg", "thumbnail.png")
 _ZIP_COPY_CHUNK_BYTES: int = 4 * 1024 * 1024
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WHITESPACE_RE = re.compile(r"\s+")
+_TRAILING_SEPS_RE = re.compile(r"[\s._\-\(\[]+$")
+_LEADING_SEPS_RE = re.compile(r"^[\s._\-]+")
+_VARIANT_MARKER_RE = re.compile(
+    r"[\s._-]+(?:p|v|ver|var|no|part|page|pg|img|pic|frame)$",
+    re.IGNORECASE,
+)
+_DIGIT_TOKEN_PREFIX_RE = re.compile(r"^\d+(?:$|[\s._\-\(\[])")
+_GENERIC_NAME_RE = re.compile(
+    r"^(?:img|image|images|pic|pics|picture|photo|page|pages|pg|p|v|ver|"
+    r"version|var|variant|variants|part|frame|shot|scan|file|untitled|"
+    r"new|final|edit|copy|alt|base|default|dsc|pxl|screenshot)"
+    r"(?:[\s._-]*\d+)*$",
+    re.IGNORECASE,
+)
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -658,6 +687,467 @@ def apply_layer_to_canvas(
     raise ValueError(f"Unsupported layer mode: {layer.mode!r}")
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedPackInput:
+    scene_pairs: list[tuple[SceneInput, SceneScanResult | None]]
+    curated: tuple[CuratedDuplicate, ...]
+    skipped: int
+    source_bytes: int
+    started_at: float
+
+
+def _sanitize_filename_stem(raw: str) -> str:
+    normalized = raw.replace("\\", "/").strip("/")
+    normalized = normalized.replace("/", " - ")
+    cleaned = _INVALID_FILENAME_RE.sub("_", normalized)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" .")
+    if not cleaned:
+        return ""
+    if cleaned.casefold() in _WINDOWS_RESERVED_STEMS:
+        return f"{cleaned}_pkg"
+    return cleaned
+
+
+def _is_meaningful_package_name(name: str) -> bool:
+    if len(name) < 2:
+        return False
+    if not any(ch.isalpha() for ch in name):
+        return False
+    return _GENERIC_NAME_RE.match(name) is None
+
+
+def _infer_filename_prefix(images: tuple[DiscoveredImage, ...]) -> str | None:
+    if not images:
+        return None
+    stems = [Path(img.relative_path).stem for img in images]
+    if len(stems) == 1:
+        cleaned = _sanitize_filename_stem(
+            _LEADING_SEPS_RE.sub("", _TRAILING_SEPS_RE.sub("", stems[0]))
+        )
+        return cleaned if _is_meaningful_package_name(cleaned) else None
+
+    folded = [s.casefold() for s in stems]
+    min_len = min(len(s) for s in folded)
+    lcp_len = 0
+    while lcp_len < min_len and len({s[lcp_len] for s in folded}) == 1:
+        lcp_len += 1
+    if lcp_len == 0:
+        return None
+
+    prefix = stems[0][:lcp_len]
+    if prefix[-1].isdigit() and any(
+        len(s) > lcp_len and s[lcp_len].isdigit() for s in stems
+    ):
+        prefix = prefix.rstrip("0123456789")
+        lcp_len = len(prefix)
+
+    if not prefix:
+        return None
+
+    suffixes = [s[lcp_len:] for s in stems]
+    if prefix[-1] not in " _-.([":
+        all_valid_boundary = all(
+            (not suf)
+            or (suf[0] in " _-.([")
+            or (_DIGIT_TOKEN_PREFIX_RE.match(suf) is not None)
+            for suf in suffixes
+        )
+        if not all_valid_boundary:
+            last_sep = max(prefix.rfind(sep) for sep in ("_", "-", " ", ".", "(", "["))
+            if last_sep <= 0:
+                return None
+            prefix = prefix[:last_sep]
+            suffixes = [s[last_sep:] for s in stems]
+
+    non_empty_sufs = [suf for suf in suffixes if suf]
+    if non_empty_sufs and all(
+        _DIGIT_TOKEN_PREFIX_RE.match(suf) is not None for suf in non_empty_sufs
+    ):
+        stripped_marker = _VARIANT_MARKER_RE.sub("", prefix)
+        if stripped_marker:
+            prefix = stripped_marker
+
+    prefix = _LEADING_SEPS_RE.sub("", _TRAILING_SEPS_RE.sub("", prefix))
+    cleaned = _sanitize_filename_stem(prefix)
+    return cleaned if _is_meaningful_package_name(cleaned) else None
+
+
+def resolve_split_package_names(
+    scene_inputs: list[SceneInput],
+    pkg_name: str,
+) -> list[str]:
+    """Derive unique, filesystem-safe package stems for each split scene.
+
+    Uses shared subfolder names first (switching to inferred filename prefixes when
+    multiple scenes share a subfolder and have distinct meaningful prefixes, or
+    numbering ``<subfolder> - 1, 2, ...`` otherwise), inferred filename prefixes for
+    root-level scenes, and ``pkg_name`` (numbered when shared) as fallback.
+
+    Args:
+        scene_inputs: Partitioned SceneInput list in output order.
+        pkg_name: Fallback package stem (typically output_path.stem).
+
+    Returns:
+        List of unique, filesystem-safe archive stems (without .packng suffix).
+    """
+    from packng.analyzer import _common_subfolder_prefix
+
+    fallback_stem = _sanitize_filename_stem(pkg_name) or "archive"
+    subfolders = [_common_subfolder_prefix(list(s_in.images)) for s_in in scene_inputs]
+    prefixes = [_infer_filename_prefix(s_in.images) for s_in in scene_inputs]
+
+    folder_groups: dict[str, list[int]] = defaultdict(list)
+    for idx, sub in enumerate(subfolders):
+        if sub:
+            folder_groups[sub.casefold()].append(idx)
+
+    use_prefix_for_folder: set[str] = set()
+    for sub_key, idxs in folder_groups.items():
+        if len(idxs) <= 1:
+            continue
+        sub_prefixes = [prefixes[i] for i in idxs]
+        if all(p is not None for p in sub_prefixes) and len(
+            {p.casefold() for p in sub_prefixes if p is not None}
+        ) >= 2:
+            use_prefix_for_folder.add(sub_key)
+
+    raw_stems: list[str] = []
+    for sub, pref in zip(subfolders, prefixes):
+        if sub:
+            if sub.casefold() in use_prefix_for_folder and pref is not None:
+                candidate = pref
+            else:
+                candidate = _sanitize_filename_stem(sub) or fallback_stem
+        elif pref is not None:
+            candidate = pref
+        else:
+            candidate = fallback_stem
+        raw_stems.append(candidate)
+
+    counts: dict[str, int] = defaultdict(int)
+    for stem in raw_stems:
+        counts[stem.casefold()] += 1
+
+    used: set[str] = set()
+    counters: dict[str, int] = defaultdict(int)
+    final_stems: list[str] = []
+    for stem in raw_stems:
+        key = stem.casefold()
+        if counts[key] == 1 and key not in used:
+            used.add(key)
+            final_stems.append(stem)
+            continue
+        while True:
+            counters[key] += 1
+            numbered = f"{stem} - {counters[key]}"
+            n_key = numbered.casefold()
+            if n_key not in used:
+                used.add(n_key)
+                final_stems.append(numbered)
+                break
+    return final_stems
+
+
+def _write_single_scene_package(
+    scene_input: SceneInput,
+    pre_scan: SceneScanResult | None,
+    out_path: Path,
+    config: PackConfig,
+    callbacks: _SceneEncodeCallbacks | None = None,
+) -> tuple[int, int]:
+    bundle = _factorize_and_encode_scene(
+        0, scene_input, pre_scan, config, callbacks=callbacks
+    )
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    try:
+        with _StreamingArchiveWriter(tmp_path, scene_count=1, window_size=1) as writer:
+            writer.add_scene(0, bundle)
+            manifest = writer.finalize()
+        if config.verify_after_pack:
+            with PackngArchive(tmp_path) as check:
+                check.verify_all()
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    notify_file_updated(out_path)
+    return manifest.total_layers, out_path.stat().st_size
+
+
+def _pack_split_packages(
+    prepared: _PreparedPackInput,
+    output_path: Path,
+    cfg: PackConfig,
+    monitor: ProgressMonitor | None = None,
+) -> PackStats:
+    scene_pairs = prepared.scene_pairs
+    stems = resolve_split_package_names(
+        [s_in for s_in, _ in scene_pairs], output_path.stem
+    )
+    out_dir = output_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pkg_paths = [out_dir / f"{stem}.packng" for stem in stems]
+
+    labeled_pairs: list[tuple[SceneInput, SceneScanResult | None]] = []
+    for (s_in, pre_scan), stem in zip(scene_pairs, stems):
+        if s_in.label.startswith("Scene "):
+            s_in = replace(s_in, label=stem)
+        labeled_pairs.append((s_in, pre_scan))
+
+    workers = (
+        cfg.max_workers
+        if cfg.max_workers is not None
+        else max(1, min(12, os.cpu_count() or 1))
+    )
+    small_idxs = [
+        idx for idx, (s_in, _) in enumerate(labeled_pairs) if len(s_in.images) <= 2
+    ]
+    large_idxs = [
+        idx for idx, (s_in, _) in enumerate(labeled_pairs) if len(s_in.images) > 2
+    ]
+
+    total_pkgs = max(1, len(labeled_pairs))
+    total_work = max(1, sum(len(s_in.images) for s_in, _ in labeled_pairs))
+    encode_span = 990 - 320
+    completed_work = 0
+    completed_pkgs = 0
+    total_layers = 0
+    archive_bytes = 0
+
+    def _emit_pkg(
+        work_pos: float,
+        step_done: int,
+        step_total: int,
+        msg: str,
+        step_is_percent: bool = False,
+    ) -> None:
+        if monitor is None:
+            return
+        overall = 320 + int(min(1.0, work_pos / total_work) * encode_span)
+        monitor.emit(
+            PackProgress(
+                overall_done=overall,
+                overall_total=1000,
+                step_done=step_done,
+                step_total=step_total,
+                phase="Packing Separate Packages",
+                message=msg,
+                step_is_percent=step_is_percent,
+            )
+        )
+
+    if len(small_idxs) > 1 and workers > 1:
+        pool_workers = (
+            min(8, workers, len(small_idxs))
+            if (
+                (cfg.codec == "zstd-filtered" and cfg.compression_level >= 10)
+                or cfg.codec == "jxl-lossless"
+            )
+            else min(workers, len(small_idxs))
+        )
+        nested_cfg = replace(cfg, zstd_workers=1, max_workers=1)
+        small_total = len(small_idxs)
+        small_done = 0
+        _emit_pkg(
+            float(completed_work),
+            0,
+            small_total,
+            f"Packing small packages (0/{small_total})...",
+        )
+        pending_small = iter(small_idxs)
+        in_flight: dict[Future[tuple[int, int]], int] = {}
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            for _ in range(pool_workers):
+                next_idx = next(pending_small, None)
+                if next_idx is None:
+                    break
+                fut = pool.submit(
+                    _write_single_scene_package,
+                    labeled_pairs[next_idx][0],
+                    labeled_pairs[next_idx][1],
+                    pkg_paths[next_idx],
+                    nested_cfg,
+                )
+                in_flight[fut] = next_idx
+
+            while in_flight:
+                if monitor is not None:
+                    monitor.check_cancelled()
+                done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    s_idx = in_flight.pop(fut)
+                    lyr_count, pkg_size = fut.result()
+                    s_in = labeled_pairs[s_idx][0]
+                    s_weight = len(s_in.images)
+                    labeled_pairs[s_idx] = (s_in, None)
+                    total_layers += lyr_count
+                    archive_bytes += pkg_size
+                    completed_work += s_weight
+                    completed_pkgs += 1
+                    small_done += 1
+                    _emit_pkg(
+                        float(completed_work),
+                        small_done,
+                        small_total,
+                        f"Package {completed_pkgs}/{total_pkgs} ({pkg_paths[s_idx].name}): "
+                        f"Small package ({small_done}/{small_total})",
+                    )
+                    next_idx = next(pending_small, None)
+                    if next_idx is not None:
+                        next_fut = pool.submit(
+                            _write_single_scene_package,
+                            labeled_pairs[next_idx][0],
+                            labeled_pairs[next_idx][1],
+                            pkg_paths[next_idx],
+                            nested_cfg,
+                        )
+                        in_flight[next_fut] = next_idx
+    else:
+        for s_idx in small_idxs:
+            if monitor is not None:
+                monitor.check_cancelled()
+            s_input, pre_scan = labeled_pairs[s_idx]
+            s_weight = len(s_input.images)
+            pkg_num = completed_pkgs + 1
+            base_work = float(completed_work)
+            pkg_name_str = pkg_paths[s_idx].name
+
+            def _on_small_layer(
+                done_l: int,
+                total_l: int,
+                p_name: str = pkg_name_str,
+                p_num: int = pkg_num,
+                weight: int = s_weight,
+                start_w: float = base_work,
+            ) -> None:
+                _emit_pkg(
+                    start_w + weight * (done_l / max(1, total_l)),
+                    done_l,
+                    total_l,
+                    f"Package {p_num}/{total_pkgs} ({p_name}): Encoding layer {done_l}/{total_l}",
+                )
+
+            cbs = (
+                _SceneEncodeCallbacks(on_layer=_on_small_layer)
+                if monitor is not None
+                else None
+            )
+            lyr_count, pkg_size = _write_single_scene_package(
+                s_input, pre_scan, pkg_paths[s_idx], cfg, callbacks=cbs
+            )
+            labeled_pairs[s_idx] = (s_input, None)
+            total_layers += lyr_count
+            archive_bytes += pkg_size
+            completed_work += s_weight
+            completed_pkgs += 1
+
+    for s_idx in large_idxs:
+        if monitor is not None:
+            monitor.check_cancelled()
+        s_input, pre_scan = labeled_pairs[s_idx]
+        s_weight = len(s_input.images)
+        pkg_num = completed_pkgs + 1
+        base_work = float(completed_work)
+        pkg_name_str = pkg_paths[s_idx].name
+        last_fact_pct = -1
+
+        def _on_factorize(
+            frac: float,
+            p_name: str = pkg_name_str,
+            p_num: int = pkg_num,
+            weight: int = s_weight,
+            start_w: float = base_work,
+        ) -> None:
+            nonlocal last_fact_pct
+            if monitor is None:
+                return
+            monitor.check_cancelled()
+            clamped = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+            pct = int(clamped * 100)
+            if pct <= last_fact_pct:
+                return
+            last_fact_pct = pct
+            _emit_pkg(
+                start_w + weight * (0.3 * clamped),
+                pct,
+                100,
+                f"Package {p_num}/{total_pkgs} ({p_name}): Factorizing {weight} variants",
+                step_is_percent=True,
+            )
+
+        def _on_layer(
+            done_l: int,
+            total_l: int,
+            p_name: str = pkg_name_str,
+            p_num: int = pkg_num,
+            weight: int = s_weight,
+            start_w: float = base_work,
+        ) -> None:
+            _emit_pkg(
+                start_w + weight * (0.3 + 0.7 * (done_l / max(1, total_l))),
+                done_l,
+                total_l,
+                f"Package {p_num}/{total_pkgs} ({p_name}): Encoding layer {done_l}/{total_l}",
+            )
+
+        cbs = (
+            _SceneEncodeCallbacks(
+                on_factorize=_on_factorize,
+                on_layer=_on_layer,
+            )
+            if monitor is not None
+            else None
+        )
+        lyr_count, pkg_size = _write_single_scene_package(
+            s_input, pre_scan, pkg_paths[s_idx], cfg, callbacks=cbs
+        )
+        labeled_pairs[s_idx] = (s_input, None)
+        total_layers += lyr_count
+        archive_bytes += pkg_size
+        completed_work += s_weight
+        completed_pkgs += 1
+
+    if monitor is not None:
+        monitor.emit(
+            PackProgress(
+                overall_done=1000,
+                overall_total=1000,
+                step_done=total_pkgs,
+                step_total=total_pkgs,
+                phase="Complete",
+                message=f"Saved {len(pkg_paths)} package(s) in {out_dir.name or str(out_dir)}",
+            )
+        )
+
+    elapsed = time.perf_counter() - prepared.started_at
+    regression = archive_bytes >= prepared.source_bytes
+    warning_msg: str | None = None
+    if regression:
+        warning_msg = (
+            f"Size regression: packages ({archive_bytes:,} B) >= "
+            f"source ({prepared.source_bytes:,} B). Common on small lossy JPEG sets or "
+            f"unrelated images."
+        )
+        logger.warning("%s", warning_msg)
+        if cfg.fail_on_regression:
+            raise RuntimeError(warning_msg)
+
+    return PackStats(
+        scene_count=len(pkg_paths),
+        variant_count=sum(len(s_in.images) for s_in, _ in labeled_pairs),
+        layer_count=total_layers,
+        skipped_non_images=prepared.skipped,
+        source_bytes=prepared.source_bytes,
+        archive_bytes=archive_bytes,
+        elapsed_seconds=elapsed,
+        size_regression=regression,
+        warning_message=warning_msg,
+        curated_duplicates=prepared.curated,
+        output_paths=tuple(str(p) for p in pkg_paths),
+    )
+
+
 def pack_inputs(
     inputs: list[Path],
     output_path: Path,
@@ -721,6 +1211,15 @@ def pack_inputs(
             dup.kept_size[1],
         )
     source_bytes = sum(img.file_size for s_in, _ in scene_pairs for img in s_in.images)
+    if cfg.split_packages:
+        prepared = _PreparedPackInput(
+            scene_pairs=scene_pairs,
+            curated=curated,
+            skipped=skipped,
+            source_bytes=source_bytes,
+            started_at=t0,
+        )
+        return _pack_split_packages(prepared, output_path, cfg, monitor=monitor)
 
     workers = (
         cfg.max_workers
@@ -961,6 +1460,7 @@ def pack_inputs(
         if tmp_path.exists():
             tmp_path.unlink()
         raise
+    notify_file_updated(output_path)
 
     if monitor is not None:
         monitor.emit(
@@ -999,6 +1499,7 @@ def pack_inputs(
         size_regression=regression,
         warning_message=warning_msg,
         curated_duplicates=curated,
+        output_paths=(str(output_path),),
     )
 
 

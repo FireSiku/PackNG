@@ -15,7 +15,12 @@ import pytest
 from PIL import Image
 
 from packng import archive as archive_mod
-from packng.analyzer import FactorizedScene, RawLayerPatch, ScannedVariantInfo
+from packng.analyzer import (
+    FactorizedScene,
+    RawLayerPatch,
+    ScannedVariantInfo,
+    SceneInput,
+)
 from packng.archive import (
     _STREAM_ZIP_SCENE_WINDOW,
     PackngArchive,
@@ -27,12 +32,14 @@ from packng.archive import (
     export_ora,
     pack_batch,
     pack_inputs,
+    resolve_split_package_names,
     unpack_archive,
     update_archive_thumbnail,
     update_manifest,
     verify_archive,
 )
 from packng.io_image import (
+    DiscoveredImage,
     RawMetadata,
     compute_pixel_sha256,
     discover_images,
@@ -44,6 +51,8 @@ from packng.models import (
     ControlGroup,
     LayerSpec,
     PackConfig,
+    PackProgress,
+    ProgressMonitor,
     TraitOption,
     UnpackConfig,
 )
@@ -823,3 +832,129 @@ def test_windows_photo_thumbnail_provider_decodes_packed_archive(
                 ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vt[2])(
                     ctypes.c_void_p(ptr_val)
                 )
+
+
+def test_resolve_split_package_names_subfolder_prefix_and_fallback_rules(
+    outputs_root: Path,
+) -> None:
+    def _scene(idx: int, rel_paths: list[str]) -> SceneInput:
+        imgs = tuple(
+            DiscoveredImage(
+                abs_path=outputs_root / rel,
+                relative_path=rel,
+                width=64,
+                height=64,
+                file_size=100,
+                mtime_ns=0,
+            )
+            for rel in rel_paths
+        )
+        return SceneInput(
+            scene_index=idx,
+            label=f"Scene {idx + 1}",
+            width=64,
+            height=64,
+            images=imgs,
+        )
+
+    scenes = [
+        _scene(0, ["SubA/01.png", "SubA/02.png"]),
+        _scene(1, ["Group/NestedSet/01.png", "Group/NestedSet/02.png"]),
+        _scene(2, ["SubB/01.png", "SubB/02.png"]),
+        _scene(3, ["SubB/03.png", "SubB/04.png"]),
+        _scene(4, ["Mixed/maker_red_01.png", "Mixed/maker_red_02.png"]),
+        _scene(5, ["Mixed/maker_blue_01.png", "Mixed/maker_blue_02.png"]),
+        _scene(6, ["maker_green_p1.png", "maker_green_p2.png"]),
+        _scene(7, ["maker_cyan_01.png", "maker_cyan_02.png"]),
+        _scene(8, ["maker_square.png", "maker_stripe.png"]),
+        _scene(9, ["GuN52KUXUAA9Y52.png", "GuN58udWwAAiiWH.png"]),
+        _scene(10, ["01.png", "02.png"]),
+        _scene(11, ["CON/01.png"]),
+    ]
+
+    names = resolve_split_package_names(scenes, "MySet")
+    assert names == [
+        "SubA",
+        "Group - NestedSet",
+        "SubB - 1",
+        "SubB - 2",
+        "maker_red",
+        "maker_blue",
+        "maker_green",
+        "maker_cyan",
+        "maker",
+        "MySet - 1",
+        "MySet - 2",
+        "CON_pkg",
+    ]
+
+
+def test_pack_inputs_split_packages_writes_verified_archives_with_thumbnails(
+    outputs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(archive_mod, "notify_file_updated", lambda _p: None)
+
+    src_dir = outputs_root / "ds_split_packages_src"
+    out_dir = outputs_root / "split_packages_out"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(2026)
+
+    def _write_pair(rel_a: str, rel_b: str, size: tuple[int, int]) -> None:
+        w, h = size
+        base = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        alt = base.copy()
+        alt[8:28, 8:28] = (240, 40, 40)
+        for rel, arr in ((rel_a, base), (rel_b, alt)):
+            dst = src_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(arr, mode="RGB").save(dst)
+
+    _write_pair("SubfolderA/01.png", "SubfolderA/02.png", (64, 64))
+    _write_pair("SubfolderB/01.png", "SubfolderB/02.png", (72, 64))
+    _write_pair("SubfolderB/03.png", "SubfolderB/04.png", (80, 64))
+    _write_pair("alpha_rect_01.png", "alpha_rect_02.png", (88, 64))
+    _write_pair("001.png", "002.png", (96, 64))
+    _write_pair("003.png", "004.png", (104, 64))
+
+    events: list[PackProgress] = []
+    stats = pack_inputs(
+        [src_dir],
+        out_dir / "MyCollection.packng",
+        PackConfig(
+            compression_level=3,
+            split_packages=True,
+            verify_after_pack=True,
+        ),
+        monitor=ProgressMonitor(on_progress=events.append),
+    )
+
+    assert stats.scene_count == 6
+    assert stats.variant_count == 12
+    assert len(stats.output_paths) == 6
+
+    created_names = sorted(Path(p).name for p in stats.output_paths)
+    assert created_names == sorted(
+        [
+            "SubfolderA.packng",
+            "SubfolderB - 1.packng",
+            "SubfolderB - 2.packng",
+            "alpha_rect.packng",
+            "MyCollection - 1.packng",
+            "MyCollection - 2.packng",
+        ]
+    )
+
+    overall_vals = [ev.overall_done for ev in events]
+    assert overall_vals == sorted(overall_vals)
+    assert overall_vals[-1] == 1000
+
+    for pkg_str in stats.output_paths:
+        pkg = Path(pkg_str)
+        assert pkg.is_file()
+        assert pkg.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        with PackngArchive(pkg) as arc:
+            assert len(arc.manifest.scenes) == 1
+            assert arc.manifest.scenes[0].scene_id == "S000"
+            assert arc.read_thumbnail() is not None
+            assert arc.verify_all() == 2

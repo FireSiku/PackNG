@@ -534,6 +534,7 @@ class PackConfig:
     zstd_workers: int = 0
     auto_split_scenes: bool = True
     split_subfolders: bool = False
+    split_packages: bool = False
     scene_diff_threshold: float = 0.95
     scene_edge_threshold: float = 0.45
     min_shared_savings: int = 1024
@@ -599,6 +600,7 @@ class PackStats:
     size_regression: bool
     warning_message: str | None = None
     curated_duplicates: tuple[CuratedDuplicate, ...] = ()
+    output_paths: tuple[str, ...] = ()
 
     @property
     def curated_count(self) -> int:

@@ -96,6 +96,7 @@ def test_cli_set_thumbnail_single_archive_and_directory_batch(
         assert arc.read_thumbnail() is None
 
     # Batch-upgrade directory of archives to stacked PNG-8 preambles
+    notified.clear()
     assert main(["set-thumbnail", str(thumb_dir)]) == 0
     assert len(notified) == 2
     for path in (arc_a, arc_b):
@@ -116,3 +117,32 @@ def test_cli_set_thumbnail_single_archive_and_directory_batch(
 
     # Out-of-range variant returns non-zero exit code
     assert main(["set-thumbnail", str(arc_a), "--variant", "999"]) == 1
+
+
+def test_cli_pack_split_packages_writes_separate_archives(
+    multi_scene_dataset: Path,
+    outputs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(archive_mod, "notify_file_updated", lambda _p: None)
+    out_dir = outputs_root / "cli_split_packages_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base_out = out_dir / "MultiPkg.packng"
+
+    rc = main(
+        [
+            "pack",
+            str(multi_scene_dataset),
+            "-o",
+            str(base_out),
+            "--level",
+            "3",
+            "--split-packages",
+        ]
+    )
+    assert rc == 0
+    created = sorted(out_dir.glob("*.packng"))
+    assert len(created) == 3
+    for pkg in created:
+        assert pkg.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        assert verify_archive(pkg) >= 1

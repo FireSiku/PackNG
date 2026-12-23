@@ -228,6 +228,11 @@ def _add_pack_options(parser: argparse.ArgumentParser) -> None:
         help="Force separate root scenes per input subfolder.",
     )
     parser.add_argument(
+        "--split-packages",
+        action="store_true",
+        help="Save each detected scene as its own separate .packng package.",
+    )
+    parser.add_argument(
         "--scene-diff-threshold",
         type=float,
         default=0.95,
@@ -292,6 +297,7 @@ def _config_from_args(args: argparse.Namespace) -> PackConfig:
         compression_level=level,
         auto_split_scenes=not bool(args.no_auto_split_scenes),
         split_subfolders=bool(args.split_subfolders),
+        split_packages=bool(args.split_packages),
         scene_diff_threshold=float(args.scene_diff_threshold),
         scene_edge_threshold=float(args.scene_edge_threshold),
         include_thumbnail=not bool(args.no_thumbnail),
@@ -308,10 +314,18 @@ def _config_from_args(args: argparse.Namespace) -> PackConfig:
 def _cmd_pack(args: argparse.Namespace) -> int:
     cfg = _config_from_args(args)
     stats = pack_inputs(args.inputs, args.output, config=cfg)
-    print(
-        f"Packed {stats.variant_count} variant(s) across {stats.scene_count} scene(s) "
-        f"({stats.layer_count} layers) in {stats.elapsed_seconds:.2f}s"
-    )
+    if cfg.split_packages:
+        print(
+            f"Packed {stats.variant_count} variant(s) into {len(stats.output_paths)} "
+            f"package(s) ({stats.layer_count} layers) in {stats.elapsed_seconds:.2f}s"
+        )
+        for out_item in stats.output_paths:
+            print(f"  - {Path(out_item).name}")
+    else:
+        print(
+            f"Packed {stats.variant_count} variant(s) across {stats.scene_count} scene(s) "
+            f"({stats.layer_count} layers) in {stats.elapsed_seconds:.2f}s"
+        )
     print(
         f"Size: {stats.source_bytes / 1e6:.2f} MB -> {stats.archive_bytes / 1e6:.2f} MB "
         f"({stats.space_saved_percent:.1f}% saved, {stats.compression_ratio:.2f}x)"
