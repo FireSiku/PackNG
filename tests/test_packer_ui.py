@@ -184,6 +184,7 @@ def test_pack_folder_dialog_cli_parity_and_codec_switching(
         assert default_cfg.dedupe_lossy_reencodes is True
         assert default_cfg.auto_split_scenes is True
         assert default_cfg.split_subfolders is False
+        assert default_cfg.split_packages is False
         assert default_cfg.scene_diff_threshold == pytest.approx(0.95)
         assert default_cfg.scene_edge_threshold == pytest.approx(0.45)
 
@@ -209,6 +210,7 @@ def test_pack_folder_dialog_cli_parity_and_codec_switching(
         assert dlg._edge_thr_spin.isEnabled() is False
 
         dlg._split_subfolders_chk.setChecked(True)
+        dlg._split_packages_chk.setChecked(True)
         dlg._dedupe_lower_res_chk.setChecked(False)
         dlg._ram_spin.setValue(256)
         dlg._temp_dir_edit.setText(str(outputs_root))
@@ -218,6 +220,7 @@ def test_pack_folder_dialog_cli_parity_and_codec_switching(
         assert custom_cfg.compression_level == 6
         assert custom_cfg.auto_split_scenes is False
         assert custom_cfg.split_subfolders is True
+        assert custom_cfg.split_packages is True
         assert custom_cfg.dedupe_lower_res is False
         assert custom_cfg.ram_budget_bytes == 256 * 1024 * 1024
         assert custom_cfg.temp_dir == str(outputs_root)
@@ -705,3 +708,63 @@ def test_multi_scene_progress_smooth_scanning_clustering_and_small_scenes(
             ev.message.startswith("Scene 5/5 (") and ": Encoding layer " in ev.message
             for ev in events
         )
+
+
+def test_pack_progress_dialog_split_packages_creates_named_archives(
+    outputs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PackProgressDialog with split_packages=True writes separate verified archives."""
+    import numpy as np
+    from PIL import Image
+
+    from packng import archive as archive_mod
+
+    monkeypatch.setattr(archive_mod, "notify_file_updated", lambda _p: None)
+    app = _ensure_qapp()
+
+    src_dir = outputs_root / "ds_ui_split_packages"
+    out_dir = outputs_root / "ui_split_packages_out"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7711)
+
+    for rel_a, rel_b, size in (
+        ("FolderBlue/01.png", "FolderBlue/02.png", (64, 64)),
+        ("artist_green_01.png", "artist_green_02.png", (72, 64)),
+        ("01.png", "02.png", (80, 64)),
+    ):
+        w, h = size
+        base = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        alt = base.copy()
+        alt[8:24, 8:24] = (20, 220, 90)
+        for rel, arr in ((rel_a, base), (rel_b, alt)):
+            dst = src_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(arr, mode="RGB").save(dst)
+
+    cfg = PackConfig(
+        compression_level=3,
+        split_packages=True,
+        verify_after_pack=True,
+    )
+    dlg = PackProgressDialog(src_dir, out_dir / "MyBundle.packng", cfg)
+    try:
+        while dlg._worker.isRunning():
+            app.processEvents()
+            dlg._worker.wait(20)
+        app.processEvents()
+
+        assert dlg.was_cancelled is False
+        assert dlg.error_message is None
+        assert dlg.stats is not None
+        assert dlg._overall_bar.value() == 1000
+        names = sorted(Path(p).name for p in dlg.stats.output_paths)
+        assert names == ["FolderBlue.packng", "MyBundle.packng", "artist_green.packng"]
+        for pkg_str in dlg.stats.output_paths:
+            pkg = Path(pkg_str)
+            assert pkg.is_file()
+            assert pkg.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+            with PackngArchive(pkg) as arc:
+                assert arc.verify_all() == 2
+    finally:
+        dlg.close()

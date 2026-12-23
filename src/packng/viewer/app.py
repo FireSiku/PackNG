@@ -2832,15 +2832,22 @@ class PackngViewerWindow(QMainWindow):
         cfg = pack_dlg.build_config()
         open_review = pack_dlg.open_review_after
 
-        # If overwriting the currently open archive, close it first so Windows allows replace
-        if (
-            self._archive is not None
-            and self._archive.path.resolve() == out_path.resolve()
+        # If overwriting the currently open archive (or packing split packages into its folder),
+        # close it first so Windows allows atomic replace.
+        if self._archive is not None and (
+            self._archive.path.resolve() == out_path.resolve()
+            or (
+                cfg.split_packages
+                and self._archive.path.resolve().parent == out_path.resolve().parent
+            )
         ):
             self._stop_prefetch()
+            self._minimap_list.stop_loading()
             self._archive.close()
             self._archive = None
             self._compositor = None
+            self._act_review_controls.setEnabled(False)
+            self._act_set_thumbnail.setEnabled(False)
 
         prog_dlg = PackProgressDialog(src_dir, out_path, cfg, parent=self)
         result = prog_dlg.exec()
@@ -2856,20 +2863,34 @@ class PackngViewerWindow(QMainWindow):
             return
 
         stats = prog_dlg.stats
+        created_paths = (
+            [Path(p) for p in stats.output_paths]
+            if stats is not None and stats.output_paths
+            else [out_path]
+        )
         if stats is not None:
-            summary = (
-                f"Packed {stats.variant_count} variant(s) across {stats.scene_count} "
-                f"scene(s): {stats.source_bytes / 1e6:.2f} MB -> "
-                f"{stats.archive_bytes / 1e6:.2f} MB "
-                f"({stats.space_saved_percent:.1f}% saved, {stats.compression_ratio:.2f}x) "
-                f"in {stats.elapsed_seconds:.1f}s."
-            )
+            if cfg.split_packages:
+                summary = (
+                    f"Saved {len(created_paths)} package(s) ({stats.variant_count} variants): "
+                    f"{stats.source_bytes / 1e6:.2f} MB -> "
+                    f"{stats.archive_bytes / 1e6:.2f} MB "
+                    f"({stats.space_saved_percent:.1f}% saved, {stats.compression_ratio:.2f}x) "
+                    f"in {stats.elapsed_seconds:.1f}s."
+                )
+            else:
+                summary = (
+                    f"Packed {stats.variant_count} variant(s) across {stats.scene_count} "
+                    f"scene(s): {stats.source_bytes / 1e6:.2f} MB -> "
+                    f"{stats.archive_bytes / 1e6:.2f} MB "
+                    f"({stats.space_saved_percent:.1f}% saved, {stats.compression_ratio:.2f}x) "
+                    f"in {stats.elapsed_seconds:.1f}s."
+                )
             if stats.curated_duplicates:
                 summary += f" Curated {len(stats.curated_duplicates)} duplicate(s)."
             self._status.showMessage(summary)
 
-        self._pending_review_after_load = open_review
-        self.open_archive(out_path)
+        self._pending_review_after_load = open_review and len(created_paths) == 1
+        self.open_archive(created_paths[0])
 
     def open_control_review_dialog(self, scene_idx: int | None = None) -> None:
         """Open the large-preview Control Review & Naming wizard for the active archive."""

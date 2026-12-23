@@ -136,6 +136,16 @@ class PackFolderDialog(QDialog):
         )
         self._split_subfolders_chk.setChecked(False)
         split_box.addWidget(self._split_subfolders_chk)
+
+        self._split_packages_chk = QCheckBox(
+            "Save all scenes as separate packages", self
+        )
+        self._split_packages_chk.setChecked(False)
+        self._split_packages_chk.setToolTip(
+            "Save each detected scene as its own .packng file in the output folder "
+            "(named by subfolder, inferred filename prefix, or '<name> - <n>')."
+        )
+        split_box.addWidget(self._split_packages_chk)
         layout.addWidget(split_group)
 
         # Baseline Options
@@ -321,6 +331,7 @@ class PackFolderDialog(QDialog):
             compression_level=int(self._level_spin.value()),
             auto_split_scenes=self._auto_split_chk.isChecked(),
             split_subfolders=self._split_subfolders_chk.isChecked(),
+            split_packages=self._split_packages_chk.isChecked(),
             scene_diff_threshold=float(self._diff_thr_spin.value()),
             scene_edge_threshold=float(self._edge_thr_spin.value()),
             ram_budget_bytes=int(self._ram_spin.value()) * 1024 * 1024,
@@ -410,7 +421,7 @@ class PackFolderDialog(QDialog):
             )
             return
         out = self.output_archive_path
-        if out.exists():
+        if not self._split_packages_chk.isChecked() and out.exists():
             answer = QMessageBox.question(
                 self,
                 "Overwrite Archive?",
