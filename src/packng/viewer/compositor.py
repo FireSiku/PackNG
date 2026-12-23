@@ -136,6 +136,15 @@ class ArchiveCompositor:
         """Return the current working ArchiveManifest (including unsaved label edits)."""
         return self._manifest
 
+    def rebind_archive(self, archive: PackngArchive) -> None:
+        """Swap the backing PackngArchive handle without clearing decoded pixel caches.
+
+        Args:
+            archive: Freshly reopened PackngArchive for the same underlying archive.
+        """
+        with self._cache_lock:
+            self.archive = archive
+
     @property
     def composite_budget_bytes(self) -> int:
         """Return maximum byte budget for cached full-canvas RGBA composites."""

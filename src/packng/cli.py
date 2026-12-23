@@ -14,10 +14,11 @@ from packng.archive import (
     pack_batch,
     pack_inputs,
     unpack_archive,
+    update_archive_thumbnail,
     verify_archive,
 )
-from packng.io_image import compare_images
-from packng.models import PackConfig, UnpackConfig
+from packng.io_image import compare_images, natural_sort_key
+from packng.models import PackConfig, UnpackConfig, infer_default_variant_index
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -125,6 +126,30 @@ def build_parser() -> argparse.ArgumentParser:
         "archive", nargs="?", type=Path, default=None, help="Optional archive to open."
     )
 
+    # set-thumbnail
+    p_thumb = subparsers.add_parser(
+        "set-thumbnail",
+        help="Update Explorer preview thumbnail preamble for one or more .packng archives.",
+    )
+    p_thumb.add_argument(
+        "targets",
+        nargs="+",
+        type=Path,
+        help="One or more .packng archive files or directories containing .packng archives.",
+    )
+    p_thumb.add_argument(
+        "--scene",
+        type=int,
+        default=0,
+        help="Zero-based scene index to render (default: 0).",
+    )
+    p_thumb.add_argument(
+        "--variant",
+        type=int,
+        default=None,
+        help="Zero-based variant index (defaults to the scene's inferred default variant).",
+    )
+
     # compare
     p_cmp = subparsers.add_parser(
         "compare",
@@ -168,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_export_ora(args)
         if args.command == "view":
             return _cmd_view(args)
+        if args.command == "set-thumbnail":
+            return _cmd_set_thumbnail(args)
         if args.command == "compare":
             return _cmd_compare(args)
     except (FileNotFoundError, ValueError, RuntimeError, IndexError, OSError) as exc:
@@ -213,7 +240,9 @@ def _add_pack_options(parser: argparse.ArgumentParser) -> None:
         help="Min Sobel edge_NCC for same-scene merge across lighting shifts (default: 0.45).",
     )
     parser.add_argument(
-        "--no-thumbnail", action="store_true", help="Omit preview thumbnail.png."
+        "--no-thumbnail",
+        action="store_true",
+        help="Omit Explorer preview thumbnail preamble.",
     )
     parser.add_argument(
         "--no-verify", action="store_true", help="Skip mandatory post-pack verification."
@@ -427,6 +456,92 @@ def _cmd_view(args: argparse.Namespace) -> int:
         )
         raise RuntimeError(f"Viewer import failed: {exc}") from exc
     return launch_with_splash(args.archive)
+
+
+def _resolve_thumbnail_targets(targets: list[Path]) -> list[Path]:
+    archives: list[Path] = []
+    seen: set[Path] = set()
+    for target in targets:
+        if target.is_dir():
+            candidates = sorted(
+                (p for p in target.glob("*.packng") if p.is_file()),
+                key=lambda p: natural_sort_key(p.name),
+            )
+            for arc in candidates:
+                resolved = arc.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    archives.append(arc)
+        elif target.is_file():
+            resolved = target.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                archives.append(target)
+        else:
+            raise FileNotFoundError(f"Target not found: {target}")
+    if not archives:
+        raise ValueError("No .packng archives found in the specified target(s).")
+    return archives
+
+
+def _update_single_archive_thumbnail(
+    arc_path: Path, scene_idx: int, variant_override: int | None
+) -> tuple[int, int]:
+    with PackngArchive(arc_path) as archive:
+        if scene_idx < 0 or scene_idx >= len(archive.manifest.scenes):
+            raise IndexError(
+                f"Scene index {scene_idx} out of range (0..{len(archive.manifest.scenes) - 1})"
+            )
+        scene = archive.manifest.scenes[scene_idx]
+        if variant_override is None:
+            default_idx = infer_default_variant_index(
+                scene.controls, len(scene.variants)
+            )
+            variant_idx = default_idx if default_idx is not None else 0
+        else:
+            variant_idx = variant_override
+            if variant_idx < 0 or variant_idx >= len(scene.variants):
+                raise IndexError(
+                    f"Variant index {variant_idx} out of range "
+                    f"(0..{len(scene.variants) - 1}) in scene {scene.scene_id}"
+                )
+        pixels = archive.reconstruct_variant(scene_idx, variant_idx)
+    written = update_archive_thumbnail(arc_path, pixels)
+    return variant_idx, written
+
+
+def _cmd_set_thumbnail(args: argparse.Namespace) -> int:
+    archives = _resolve_thumbnail_targets(list(args.targets))
+    scene_idx = int(args.scene)
+    variant_override = int(args.variant) if args.variant is not None else None
+    if len(archives) == 1:
+        arc_path = archives[0]
+        variant_idx, written = _update_single_archive_thumbnail(
+            arc_path, scene_idx, variant_override
+        )
+        print(
+            f"[OK] {arc_path.name}: updated thumbnail from S{scene_idx:03d} "
+            f"variant {variant_idx} ({written / 1024:.1f} KB PNG-8)"
+        )
+        return 0
+
+    failures = 0
+    for arc_path in archives:
+        try:
+            variant_idx, written = _update_single_archive_thumbnail(
+                arc_path, scene_idx, variant_override
+            )
+            print(
+                f"[OK]   {arc_path.name}: S{scene_idx:03d} variant {variant_idx} "
+                f"({written / 1024:.1f} KB PNG-8)"
+            )
+        except (FileNotFoundError, ValueError, IndexError, OSError) as exc:
+            failures += 1
+            print(f"[FAIL] {arc_path.name}: {exc}", file=sys.stderr)
+    print(
+        f"Updated thumbnails for {len(archives) - failures}/{len(archives)} archive(s)."
+    )
+    return 1 if failures > 0 else 0
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:

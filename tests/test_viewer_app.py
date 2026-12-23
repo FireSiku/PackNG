@@ -908,3 +908,55 @@ def test_inspector_unattached_tab_pages_stay_hidden_across_archive_switches(
         assert win._scenes_page.isVisible() is False
     finally:
         win.close()
+
+
+def test_viewer_set_current_view_as_archive_thumbnail_updates_preamble(
+    combinatorial_dataset: Path,
+    outputs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File -> Set Current View as Archive Thumbnail updates preamble and keeps caches warm."""
+    from packng import archive as archive_mod
+    from packng.archive import PackngArchive, verify_archive
+
+    _ensure_qapp()
+    arc_path = outputs_root / "viewer_set_thumb.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        arc_path,
+        PackConfig(compression_level=3, min_shared_savings=64),
+    )
+
+    with PackngArchive(arc_path) as arc:
+        initial_thumb = arc.read_thumbnail()
+        assert initial_thumb is not None
+
+    notified: list[Path] = []
+    monkeypatch.setattr(archive_mod, "notify_file_updated", notified.append)
+
+    win = PackngViewerWindow(initial_archive=None, prompt_association=False)
+    try:
+        assert win._act_set_thumbnail.isEnabled() is False
+        win.open_archive(arc_path, use_async=False)
+        assert win._act_set_thumbnail.isEnabled() is True
+
+        comp_before = win._compositor
+        win._step_variant(5)
+        win._on_set_current_as_thumbnail()
+
+        assert win._compositor is comp_before
+        assert notified == [arc_path.resolve()]
+        assert "PNG-8" in win._status.currentMessage()
+
+        # Stepping variants after archive rebind continues working cleanly
+        win._step_variant(1)
+        assert win._last_state is not None
+    finally:
+        win.close()
+
+    with PackngArchive(arc_path) as arc:
+        updated_thumb = arc.read_thumbnail()
+        assert updated_thumb is not None
+        assert updated_thumb.startswith(b"\x89PNG\r\n\x1a\n")
+        assert updated_thumb != initial_thumb
+    assert verify_archive(arc_path) == 12

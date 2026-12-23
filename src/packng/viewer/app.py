@@ -73,6 +73,7 @@ from packng.archive import (
     PackngArchive,
     export_ora,
     unpack_archive,
+    update_archive_thumbnail,
     update_manifest,
 )
 from packng.cache import ByteLRU
@@ -1422,6 +1423,7 @@ class PackngViewerWindow(QMainWindow):
         self._save_labels_btn.setEnabled(False)
         self._review_labels_btn.setEnabled(True)
         self._act_review_controls.setEnabled(True)
+        self._act_set_thumbnail.setEnabled(True)
         self.setWindowTitle(f"PackNG Viewer - {archive.path.name}")
 
         self._refresh_archive_mode_and_tabs()
@@ -1460,6 +1462,13 @@ class PackngViewerWindow(QMainWindow):
             lambda: self.open_control_review_dialog()
         )
         menu_file.addAction(self._act_review_controls)
+
+        self._act_set_thumbnail = QAction(
+            "Set Current View as Archive &Thumbnail", self
+        )
+        self._act_set_thumbnail.setEnabled(False)
+        self._act_set_thumbnail.triggered.connect(self._on_set_current_as_thumbnail)
+        menu_file.addAction(self._act_set_thumbnail)
         menu_file.addSeparator()
 
         act_export_one = QAction("&Export Current PNG...", self)
@@ -2769,6 +2778,39 @@ class PackngViewerWindow(QMainWindow):
         self._status.showMessage(
             "Saved updated labels to manifest.json (no pixels re-encoded)."
         )
+
+    def _on_set_current_as_thumbnail(self) -> None:
+        if (
+            self._archive is None
+            or self._compositor is None
+            or self._last_state is None
+        ):
+            return
+        state = self._last_state
+        pixels = (
+            self._last_result.rgba_pixels
+            if self._last_result is not None
+            else self._compositor.render_layers(
+                state.scene_index, state.active_layer_ids
+            )
+        )
+        archive_path = self._archive.path
+        self._stop_prefetch()
+        self._minimap_list.stop_loading()
+        self._archive.close()
+        thumb_bytes = 0
+        try:
+            thumb_bytes = update_archive_thumbnail(archive_path, pixels)
+        except (ValueError, OSError) as exc:
+            QMessageBox.critical(self, "Update Thumbnail Failed", str(exc))
+            return
+        finally:
+            self._archive = PackngArchive(archive_path)
+            self._compositor.rebind_archive(self._archive)
+        msg = f"Updated archive thumbnail ({thumb_bytes / 1024:.1f} KB PNG-8)."
+        if is_association_supported():
+            msg += " Windows Explorer preview refreshed."
+        self._status.showMessage(msg)
 
     def _on_open_dialog(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(

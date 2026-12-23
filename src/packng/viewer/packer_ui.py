@@ -142,7 +142,7 @@ class PackFolderDialog(QDialog):
         base_group = QGroupBox("Options", self)
         base_form = QFormLayout(base_group)
 
-        self._thumb_chk = QCheckBox("Include preview thumbnail.png", self)
+        self._thumb_chk = QCheckBox("Include Explorer preview thumbnail", self)
         self._thumb_chk.setChecked(True)
         base_form.addRow(self._thumb_chk)
 

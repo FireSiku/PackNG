@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from packng import archive as archive_mod
+from packng.archive import PackngArchive, verify_archive
 from packng.cli import main
 
 
@@ -55,3 +59,60 @@ def test_cli_compare_identifies_lossless_match_and_mismatch(
     rel1 = orig_files[1].relative_to(combinatorial_dataset)
     assert main(["compare", str(orig_files[0]), str(out_dir / rel0)]) == 0
     assert main(["compare", str(orig_files[0]), str(out_dir / rel1)]) == 1
+
+
+def test_cli_set_thumbnail_single_archive_and_directory_batch(
+    combinatorial_dataset: Path,
+    outputs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notified: list[Path] = []
+    monkeypatch.setattr(archive_mod, "notify_file_updated", notified.append)
+
+    thumb_dir = outputs_root / "cli_set_thumb_dir"
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    arc_a = thumb_dir / "set_a.packng"
+    arc_b = thumb_dir / "set_b.packng"
+
+    assert (
+        main(
+            [
+                "pack",
+                str(combinatorial_dataset),
+                "-o",
+                str(arc_a),
+                "--level",
+                "3",
+                "--no-thumbnail",
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(["pack", str(combinatorial_dataset), "-o", str(arc_b), "--level", "3"])
+        == 0
+    )
+    with PackngArchive(arc_a) as arc:
+        assert arc.read_thumbnail() is None
+
+    # Batch-upgrade directory of archives to stacked PNG-8 preambles
+    assert main(["set-thumbnail", str(thumb_dir)]) == 0
+    assert len(notified) == 2
+    for path in (arc_a, arc_b):
+        assert path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        assert verify_archive(path) == 12
+
+    with PackngArchive(arc_a) as arc:
+        default_thumb = arc.read_thumbnail()
+        assert default_thumb is not None
+
+    # Select explicit non-default variant on single archive
+    assert main(["set-thumbnail", str(arc_a), "--scene", "0", "--variant", "5"]) == 0
+    with PackngArchive(arc_a) as arc:
+        updated_thumb = arc.read_thumbnail()
+        assert updated_thumb is not None
+        assert updated_thumb != default_thumb
+        assert arc.verify_all() == 12
+
+    # Out-of-range variant returns non-zero exit code
+    assert main(["set-thumbnail", str(arc_a), "--variant", "999"]) == 1
