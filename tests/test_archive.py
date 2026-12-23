@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import io
 import os
+import sys
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -11,17 +14,21 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from packng.analyzer import ScannedVariantInfo
+from packng import archive as archive_mod
+from packng.analyzer import FactorizedScene, RawLayerPatch, ScannedVariantInfo
 from packng.archive import (
     _STREAM_ZIP_SCENE_WINDOW,
     PackngArchive,
+    _build_thumbnail_bytes,
     _EncodedLayerResult,
     _EncodedSceneBundle,
     _StreamingArchiveWriter,
+    encode_preview_thumbnail,
     export_ora,
     pack_batch,
     pack_inputs,
     unpack_archive,
+    update_archive_thumbnail,
     update_manifest,
     verify_archive,
 )
@@ -31,7 +38,15 @@ from packng.io_image import (
     discover_images,
     load_image,
 )
-from packng.models import BBox, CanvasSpec, LayerSpec, PackConfig, UnpackConfig
+from packng.models import (
+    BBox,
+    CanvasSpec,
+    ControlGroup,
+    LayerSpec,
+    PackConfig,
+    TraitOption,
+    UnpackConfig,
+)
 
 
 @pytest.mark.parametrize("codec", ["zstd-filtered", "png"])
@@ -430,3 +445,381 @@ def test_pack_verify_compose_and_unpack_jxl_lossless_rgb_and_rgba(
         unpack_dir = outputs_root / f"unpacked_{name}"
         written = unpack_archive(arc_path, unpack_dir)
         assert len(written) == expected_vars
+
+
+def test_encode_preview_thumbnail_stacked_frame_aspect_and_alpha() -> None:
+    landscape = np.full((500, 900, 3), (40, 120, 210), dtype=np.uint8)
+    landscape[100:400, 200:700] = (230, 80, 60)
+    png_land = encode_preview_thumbnail(landscape)
+    assert png_land.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(io.BytesIO(png_land)) as im:
+        assert im.mode == "P"
+        assert im.width > im.height
+        assert max(im.size) <= 384
+        rgba = im.convert("RGBA")
+        assert rgba.getpixel((0, 0))[3] == 0
+        assert rgba.getpixel((rgba.width - 1, rgba.height - 1))[3] == 0
+        assert rgba.getpixel((rgba.width - 6, 6))[3] == 255
+
+    portrait = np.full((900, 500, 4), (30, 170, 90, 255), dtype=np.uint8)
+    png_port = encode_preview_thumbnail(portrait)
+    with Image.open(io.BytesIO(png_port)) as im:
+        assert im.height > im.width
+        assert max(im.size) <= 384
+        rgba = im.convert("RGBA")
+        assert rgba.getpixel((0, 0))[3] == 0
+        assert rgba.getpixel((rgba.width - 1, rgba.height - 1))[3] == 0
+
+    with pytest.raises(ValueError, match="max_size"):
+        encode_preview_thumbnail(landscape, max_size=8)
+    with pytest.raises(ValueError, match="pixel array"):
+        encode_preview_thumbnail(np.zeros((32, 32), dtype=np.uint8))
+
+
+def test_packed_archive_writes_stacked_png_preamble_and_no_inner_thumbnail(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    arc_path = outputs_root / "preamble_default.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        arc_path,
+        PackConfig(compression_level=3, include_thumbnail=True),
+    )
+
+    raw_head = arc_path.read_bytes()[:8]
+    assert raw_head == b"\x89PNG\r\n\x1a\n"
+    assert zipfile.is_zipfile(arc_path) is True
+
+    with zipfile.ZipFile(arc_path, "r") as zf:
+        assert zf.testzip() is None
+        assert "thumbnail.png" not in zf.namelist()
+        assert "thumbnail.jpg" not in zf.namelist()
+        first_offset = min(info.header_offset for info in zf.infolist())
+        assert first_offset > 0
+
+    expected_preamble = arc_path.read_bytes()[:first_offset]
+    with PackngArchive(arc_path) as arc:
+        assert arc.read_thumbnail() == expected_preamble
+        assert arc.verify_all() == 12
+
+    no_thumb_path = outputs_root / "preamble_disabled.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        no_thumb_path,
+        PackConfig(compression_level=3, include_thumbnail=False),
+    )
+    assert no_thumb_path.read_bytes()[:4] == b"PK\x03\x04"
+    with PackngArchive(no_thumb_path) as arc:
+        assert arc.read_thumbnail() is None
+        assert arc.verify_all() == 12
+
+
+def test_build_thumbnail_bytes_anchors_to_inferred_default_variant(
+    outputs_root: Path,
+) -> None:
+    base_px = np.full((64, 64, 3), (20, 40, 220), dtype=np.uint8)
+    red_patch_px = np.full((48, 48, 3), (230, 30, 30), dtype=np.uint8)
+    base_patch = RawLayerPatch(
+        layer_id="S000_base",
+        role="base",
+        bbox=BBox(0, 0, 64, 64),
+        z_order=-1,
+        pixels=base_px,
+        mask=None,
+        support_variants=(0, 1),
+        pixel_count=64 * 64,
+    )
+    red_patch = RawLayerPatch(
+        layer_id="S000_L0001",
+        role="shared",
+        bbox=BBox(8, 8, 48, 48),
+        z_order=0,
+        pixels=red_patch_px,
+        mask=None,
+        support_variants=(1,),
+        pixel_count=48 * 48,
+    )
+    empty_meta = RawMetadata(
+        dpi=None, srgb=None, gamma=None, text={}, icc_bytes=None, exif_bytes=None
+    )
+    variants = tuple(
+        ScannedVariantInfo(
+            variant_id=idx,
+            relative_path=f"rect_{idx}.png",
+            abs_path=outputs_root / f"rect_{idx}.png",
+            source_format="PNG",
+            export_mode="RGB",
+            mtime_ns=0,
+            file_size=128,
+            pixel_sha256="b" * 64,
+            raw_metadata=empty_meta,
+        )
+        for idx in range(2)
+    )
+    controls = (
+        ControlGroup(
+            group_id="G00",
+            label="Square Color",
+            kind="radio",
+            options=(
+                TraitOption(
+                    option_id="O00", label="Default", support_variants=(1,)
+                ),
+                TraitOption(
+                    option_id="O01", label="Blue", support_variants=(0,)
+                ),
+            ),
+        ),
+    )
+    scene = FactorizedScene(
+        scene_id="S000",
+        label="Geometric",
+        canvas=CanvasSpec(width=64, height=64, storage_channels=3),
+        base_patch=base_patch,
+        delta_patches=(red_patch,),
+        variants=variants,
+        variant_layer_ids=((), ("S000_L0001",)),
+        controls=controls,
+    )
+
+    thumb_bytes = _build_thumbnail_bytes(scene)
+    with Image.open(io.BytesIO(thumb_bytes)) as im:
+        rgba = im.convert("RGBA")
+        r, g, b, a = rgba.getpixel((32, rgba.height - 32))
+        assert a == 255
+        assert r > 180 and b < 80
+
+
+def test_streaming_writer_writes_preamble_when_scene0_arrives_after_flush(
+    outputs_root: Path,
+) -> None:
+    tmp_zip = outputs_root / "streaming_late_preamble.packng"
+    sample_thumb = encode_preview_thumbnail(
+        np.full((64, 64, 3), (40, 160, 220), dtype=np.uint8)
+    )
+
+    def _make_bundle(idx: int) -> _EncodedSceneBundle:
+        scene_id = f"S{idx:03d}"
+        payload = f"scene_payload_{idx}".encode("ascii")
+        layer = LayerSpec(
+            layer_id=f"{scene_id}_base",
+            layer_type="copy",
+            role="base",
+            codec="zstd-filtered",
+            mode="opaque",
+            path=f"layers/{scene_id}_base.zstf",
+            mask_path=None,
+            bbox=BBox(0, 0, 8, 8),
+            z_order=-1,
+            pixel_count=64,
+            compressed_bytes=len(payload),
+            support_variants=(0,),
+        )
+        variant = ScannedVariantInfo(
+            variant_id=0,
+            relative_path=f"s_{idx}.png",
+            abs_path=outputs_root / f"s_{idx}.png",
+            source_format="PNG",
+            export_mode="RGB",
+            mtime_ns=0,
+            file_size=64,
+            pixel_sha256="c" * 64,
+            raw_metadata=RawMetadata(
+                dpi=None, srgb=None, gamma=None, text={}, icc_bytes=None, exif_bytes=None
+            ),
+        )
+        return _EncodedSceneBundle(
+            scene_id=scene_id,
+            label=f"Scene {idx + 1}",
+            canvas=CanvasSpec(width=8, height=8, storage_channels=3),
+            encoded_base=_EncodedLayerResult(
+                spec=layer, payload=payload, mask_payload=None
+            ),
+            encoded_deltas=(),
+            variants=(variant,),
+            variant_layer_ids=((),),
+            controls=(),
+            thumb_bytes=sample_thumb if idx == 0 else None,
+        )
+
+    # Scenes 1..6 arrive first so disk ZIP opens before Scene 0 arrives.
+    with _StreamingArchiveWriter(tmp_zip, scene_count=7) as writer:
+        for idx in (1, 2, 3, 4, 5, 6):
+            writer.add_scene(idx, _make_bundle(idx))
+        assert writer.is_disk_open is True
+        writer.add_scene(0, _make_bundle(0))
+        writer.finalize()
+
+    assert zipfile.is_zipfile(tmp_zip) is True
+    with zipfile.ZipFile(tmp_zip, "r") as zf:
+        assert zf.testzip() is None
+        assert zf.namelist()[0] == "PACKNG_FORMAT"
+        assert "thumbnail.png" not in zf.namelist()
+        first_offset = min(info.header_offset for info in zf.infolist())
+    assert tmp_zip.read_bytes()[:first_offset] == sample_thumb
+
+
+def test_update_manifest_preserves_preamble_byte_for_byte(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    arc_path = outputs_root / "manifest_keeps_preamble.packng"
+    pack_inputs([combinatorial_dataset], arc_path, PackConfig(compression_level=3))
+
+    with PackngArchive(arc_path) as arc:
+        thumb_before = arc.read_thumbnail()
+        assert thumb_before is not None
+        renamed = replace(arc.manifest.scenes[0], label="Renamed Scene")
+        new_manifest = replace(arc.manifest, scenes=(renamed,))
+
+    update_manifest(arc_path, new_manifest)
+
+    with PackngArchive(arc_path) as arc:
+        assert arc.manifest.scenes[0].label == "Renamed Scene"
+        assert arc.read_thumbnail() == thumb_before
+        assert arc.verify_all() == 12
+
+
+def test_update_archive_thumbnail_strips_legacy_entry_and_notifies(
+    combinatorial_dataset: Path,
+    outputs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_arc = outputs_root / "legacy_thumb_src.packng"
+    legacy_arc = outputs_root / "legacy_thumb_upgrade.packng"
+    pack_inputs(
+        [combinatorial_dataset],
+        src_arc,
+        PackConfig(compression_level=3, include_thumbnail=False),
+    )
+
+    legacy_buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (10, 20, 30)).save(legacy_buf, format="PNG")
+    legacy_png = legacy_buf.getvalue()
+    with (
+        zipfile.ZipFile(src_arc, "r") as zin,
+        zipfile.ZipFile(legacy_arc, "w", compression=zipfile.ZIP_STORED) as zout,
+    ):
+        for info in zin.infolist():
+            zout.writestr(info.filename, zin.read(info.filename))
+        zout.writestr("thumbnail.png", legacy_png)
+
+    with PackngArchive(legacy_arc) as arc:
+        assert arc.read_thumbnail() == legacy_png
+
+    notified: list[Path] = []
+    monkeypatch.setattr(archive_mod, "notify_file_updated", notified.append)
+
+    green_pixels = np.full((128, 128, 3), (30, 200, 60), dtype=np.uint8)
+    written_len = update_archive_thumbnail(legacy_arc, green_pixels)
+    assert written_len > 0
+    assert notified == [legacy_arc.resolve()]
+    assert legacy_arc.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+    with zipfile.ZipFile(legacy_arc, "r") as zf:
+        assert zf.testzip() is None
+        assert "thumbnail.png" not in zf.namelist()
+        first_offset = min(info.header_offset for info in zf.infolist())
+    assert first_offset == written_len
+
+    with PackngArchive(legacy_arc) as arc:
+        new_thumb = arc.read_thumbnail()
+        assert new_thumb is not None
+        assert len(new_thumb) == written_len
+        assert new_thumb != legacy_png
+        assert arc.verify_all() == 12
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM PhotoThumbnailProvider test")
+def test_windows_photo_thumbnail_provider_decodes_packed_archive(
+    combinatorial_dataset: Path, outputs_root: Path
+) -> None:
+    from ctypes import wintypes
+
+    arc_path = outputs_root / "win_com_thumb_smoke.packng"
+    pack_inputs([combinatorial_dataset], arc_path, PackConfig(compression_level=3))
+    data = arc_path.read_bytes()
+
+    ole32 = ctypes.windll.ole32  # type: ignore[attr-defined]
+    shlwapi = ctypes.windll.shlwapi  # type: ignore[attr-defined]
+    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("D1", wintypes.DWORD),
+            ("D2", wintypes.WORD),
+            ("D3", wintypes.WORD),
+            ("D4", ctypes.c_ubyte * 8),
+        ]
+
+    def _guid(text: str) -> _GUID:
+        parsed = _GUID()
+        assert ole32.CLSIDFromString(text, ctypes.byref(parsed)) == 0
+        return parsed
+
+    clsid_photo = _guid("{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}")
+    iid_iws = _guid("{B824B49D-22AC-4161-AC8A-9916E8FA3F7F}")
+    iid_itp = _guid("{E357FCCD-A995-4576-B01F-234630154E96}")
+
+    shlwapi.SHCreateMemStream.argtypes = [ctypes.c_char_p, wintypes.UINT]
+    shlwapi.SHCreateMemStream.restype = ctypes.c_void_p
+
+    ole32.CoInitializeEx(None, 2)
+    p_iws = ctypes.c_void_p()
+    p_itp = ctypes.c_void_p()
+    stream: int | None = None
+    hbmp = wintypes.HBITMAP()
+    try:
+        hr_create = ole32.CoCreateInstance(
+            ctypes.byref(clsid_photo),
+            None,
+            1,
+            ctypes.byref(iid_iws),
+            ctypes.byref(p_iws),
+        )
+        assert hr_create == 0
+        vtable_iws = ctypes.cast(
+            ctypes.cast(p_iws, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        qi_fn = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        )(vtable_iws[0])
+        init_fn = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD
+        )(vtable_iws[3])
+
+        stream = shlwapi.SHCreateMemStream(data, len(data))
+        assert stream is not None
+        assert init_fn(p_iws, stream, 0) == 0
+        assert qi_fn(p_iws, ctypes.byref(iid_itp), ctypes.byref(p_itp)) == 0
+
+        vtable_itp = ctypes.cast(
+            ctypes.cast(p_itp, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        get_thumb_fn = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.POINTER(wintypes.HBITMAP),
+            ctypes.POINTER(ctypes.c_int),
+        )(vtable_itp[3])
+        alpha_type = ctypes.c_int()
+        assert get_thumb_fn(p_itp, 256, ctypes.byref(hbmp), ctypes.byref(alpha_type)) == 0
+        assert bool(hbmp.value) is True
+        assert alpha_type.value == 2
+    finally:
+        if hbmp.value:
+            gdi32.DeleteObject(hbmp)
+        for ptr_val in (p_itp.value, p_iws.value, stream):
+            if ptr_val:
+                vt = ctypes.cast(
+                    ctypes.cast(ctypes.c_void_p(ptr_val), ctypes.POINTER(ctypes.c_void_p))[0],
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vt[2])(
+                    ctypes.c_void_p(ptr_val)
+                )

@@ -6,10 +6,12 @@ This document defines the portable, language-neutral **PackNG** (`.packng`) arch
 
 ## 1. Container Format (`.packng`)
 
-A `.packng` file is a standard **ZIP** archive (PKWARE APPNOTE, ZIP64 permitted for archives exceeding 4 GiB).
+A `.packng` file is a standard **ZIP** archive (PKWARE APPNOTE, ZIP64 permitted for archives exceeding 4 GiB), optionally preceded by a standard image preamble at byte 0.
 
-- All entries **MUST** be stored with compression method `0` (`ZIP_STORED`, uncompressed at the ZIP layer) to avoid double compression and enable instant random-access reads and memory mapping.
-- The **first entry** in the archive **MUST** be named `PACKNG_FORMAT` containing the exact UTF-8 bytes:
+- **Optional Preview Preamble:** A `.packng` file **MAY** start with a self-contained PNG (or JPEG) preview image immediately before the first ZIP local file header (standard ZIP APPNOTE preamble). Standard ZIP readers locate the archive via the End of Central Directory (EOCD) record at the end of the file, while OS thumbnail providers (such as Windows' built-in `PhotoThumbnailProvider`) decode the preview directly from byte 0. Default archives embed a 384px max-edge 256-color `PNG-8` (`tRNS` alpha) stacked-pages preview of Scene 0's default variant.
+- **Backward Compatibility:** Readers **SHOULD** inspect the file preamble first and fall back to a legacy inner `thumbnail.jpg` or `thumbnail.png` ZIP entry when no preamble is present.
+- All ZIP entries **MUST** be stored with compression method `0` (`ZIP_STORED`, uncompressed at the ZIP layer) to avoid double compression and enable instant random-access reads and memory mapping.
+- The **first ZIP entry** in the archive **MUST** be named `PACKNG_FORMAT` containing the exact UTF-8 bytes:
 
 ```text
 PACKNG/1\n
@@ -18,16 +20,16 @@ PACKNG/1\n
 ### Standard Archive Layout
 
 ```text
-archive.packng (ZIP_STORED)
+archive.packng ([optional PNG/JPEG preview preamble] + ZIP_STORED)
+├── [preamble]                 # Optional 384px stacked-pages PNG-8 preview at byte 0
 ├── PACKNG_FORMAT              # UTF-8 magic/version marker: "PACKNG/1\n"
 ├── manifest.json              # UTF-8 JSON manifest (Section 2)
-├── thumbnail.png              # Optional preview PNG (max 512px) of Scene 0 Variant 0
 ├── meta/
 │   └── <sha256>.bin           # Deduplicated binary metadata blobs (ICC profiles, EXIF)
 └── layers/
-    ├── S000_base.zstf         # Base canvas for Scene 0 (or .png when codec="png")
+    ├── S000_base.zstf         # Base canvas for Scene 0 (or .jxl / .png)
     ├── S000_L0001.zstf        # Tightly cropped delta layer for Scene 0
-    ├── S000_L0001.mask.png    # Optional 1-bit mask (only for codec="png", mode="masked_copy")
+    ├── S000_L0001.mask.png    # Optional 1-bit mask (only for codec="png"/"jxl-lossless", mode="masked_copy")
     └── S001_base.zstf         # Base canvas for Scene 1 (multi-scene archives)
 ```
 

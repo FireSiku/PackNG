@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import shutil
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -22,11 +23,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from packng import __version__
 from packng.codecs import (
@@ -76,11 +77,18 @@ from packng.models import (
     SceneSpec,
     UnpackConfig,
     VariantSpec,
+    infer_default_variant_index,
 )
+from packng.platform_assoc import notify_file_updated
 
 logger = logging.getLogger(__name__)
 
 _STREAM_ZIP_SCENE_WINDOW: int = 5
+_THUMBNAIL_MAX_SIZE: int = 384
+_PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
+_JPEG_MAGIC: bytes = b"\xff\xd8\xff"
+_LEGACY_THUMBNAIL_ENTRIES: tuple[str, ...] = ("thumbnail.jpg", "thumbnail.png")
+_ZIP_COPY_CHUNK_BYTES: int = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +129,9 @@ class _StreamingArchiveWriter:
             raise ValueError(f"window_size must be >= 1, got {window_size}")
         self._tmp_path = tmp_path
         self._window_size = window_size
+        self._raw_fh: BinaryIO | None = None
         self._zf: zipfile.ZipFile | None = None
+        self._preamble_written: bool = False
         self._buffer: deque[tuple[int, list[tuple[str, bytes]]]] = deque()
         self._blob_store: dict[str, bytes] = {}
         self._scene_specs: list[SceneSpec | None] = [None] * scene_count
@@ -228,20 +238,33 @@ class _StreamingArchiveWriter:
             zf.writestr("manifest.json", manifest.to_json_bytes())
 
         self.close()
+        if self._thumb_bytes is not None and not self._preamble_written:
+            rewrite_tmp = self._tmp_path.with_suffix(
+                self._tmp_path.suffix + ".preamble.tmp"
+            )
+            _rewrite_archive_zip(
+                self._tmp_path,
+                rewrite_tmp,
+                preamble=self._thumb_bytes,
+            )
+            self._preamble_written = True
         return manifest
 
     def close(self) -> None:
         """Close the open ZIP handle if active and drop buffered references."""
-        if self._zf is not None:
-            self._zf.close()
-            self._zf = None
+        try:
+            if self._zf is not None:
+                self._zf.close()
+                self._zf = None
+        finally:
+            if self._raw_fh is not None:
+                self._raw_fh.close()
+                self._raw_fh = None
         self._buffer.clear()
 
     def _write_aux_entries(
         self, zf: zipfile.ZipFile, metadata_blobs_map: dict[str, str]
     ) -> None:
-        if self._thumb_bytes is not None:
-            zf.writestr("thumbnail.png", self._thumb_bytes)
         for sha_hex, zip_rel in metadata_blobs_map.items():
             zf.writestr(zip_rel, self._blob_store[sha_hex])
 
@@ -254,13 +277,22 @@ class _StreamingArchiveWriter:
     def _ensure_zip_open(self) -> zipfile.ZipFile:
         if self._zf is None:
             self._tmp_path.parent.mkdir(parents=True, exist_ok=True)
-            self._zf = zipfile.ZipFile(
-                self._tmp_path,
-                mode="w",
-                compression=zipfile.ZIP_STORED,
-                allowZip64=True,
-            )
-            self._zf.writestr("PACKNG_FORMAT", FORMAT_MAGIC)
+            raw_fh = self._tmp_path.open("wb")
+            try:
+                if self._thumb_bytes is not None:
+                    raw_fh.write(self._thumb_bytes)
+                    self._preamble_written = True
+                self._zf = zipfile.ZipFile(
+                    raw_fh,
+                    mode="w",
+                    compression=zipfile.ZIP_STORED,
+                    allowZip64=True,
+                )
+                self._raw_fh = raw_fh
+                self._zf.writestr("PACKNG_FORMAT", FORMAT_MAGIC)
+            except Exception:
+                raw_fh.close()
+                raise
         return self._zf
 
     def _flush_oldest(self) -> None:
@@ -317,14 +349,19 @@ class PackngArchive:
                 self._closed = True
 
     def read_thumbnail(self) -> bytes | None:
-        """Return raw PNG bytes of thumbnail.png if present in the archive."""
+        """Return preview thumbnail bytes from the file preamble or legacy ZIP entry."""
         with self._zip_lock:
             if self._closed:
                 return None
-            try:
-                return self._zip.read("thumbnail.png")
-            except KeyError:
-                return None
+            preamble = _read_zip_preamble(self.path, self._zip)
+            if preamble is not None:
+                return preamble
+            for legacy_name in _LEGACY_THUMBNAIL_ENTRIES:
+                try:
+                    return self._zip.read(legacy_name)
+                except KeyError:
+                    continue
+            return None
 
     def load_metadata_blobs(self) -> dict[str, bytes]:
         """Load and cache all deduplicated binary metadata blobs from meta/."""
@@ -1022,11 +1059,162 @@ def pack_batch(
     return results
 
 
+def _read_zip_preamble(archive_path: Path, zf: zipfile.ZipFile) -> bytes | None:
+    infos = zf.infolist()
+    if not infos:
+        return None
+    first_offset = min(info.header_offset for info in infos)
+    if first_offset <= 0:
+        return None
+    with archive_path.open("rb") as fh:
+        head = fh.read(min(first_offset, 8))
+        if not (head.startswith(_PNG_MAGIC) or head.startswith(_JPEG_MAGIC)):
+            return None
+        if first_offset <= len(head):
+            return head
+        return head + fh.read(first_offset - len(head))
+
+
+def _copy_zip_entry(
+    src_zip: zipfile.ZipFile,
+    dst_zip: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+) -> None:
+    out_info = zipfile.ZipInfo(info.filename)
+    out_info.compress_type = zipfile.ZIP_STORED
+    with (
+        src_zip.open(info, mode="r") as src_fh,
+        dst_zip.open(
+            out_info,
+            mode="w",
+            force_zip64=info.file_size >= zipfile.ZIP64_LIMIT,
+        ) as dst_fh,
+    ):
+        shutil.copyfileobj(src_fh, dst_fh, _ZIP_COPY_CHUNK_BYTES)
+
+
+def _rewrite_archive_zip(
+    src_path: Path,
+    tmp_path: Path,
+    *,
+    preamble: bytes | None,
+    manifest_bytes: bytes | None = None,
+    drop_names: frozenset[str] = frozenset(),
+) -> None:
+    skip = set(drop_names)
+    skip.add("PACKNG_FORMAT")
+    if manifest_bytes is not None:
+        skip.add("manifest.json")
+    try:
+        with (
+            zipfile.ZipFile(src_path, mode="r") as src_zip,
+            tmp_path.open("wb") as raw_fh,
+        ):
+            if preamble is not None:
+                raw_fh.write(preamble)
+            with zipfile.ZipFile(
+                raw_fh,
+                mode="w",
+                compression=zipfile.ZIP_STORED,
+                allowZip64=True,
+            ) as dst_zip:
+                dst_zip.writestr("PACKNG_FORMAT", FORMAT_MAGIC)
+                if manifest_bytes is not None:
+                    dst_zip.writestr("manifest.json", manifest_bytes)
+                for info in src_zip.infolist():
+                    if info.filename in skip:
+                        continue
+                    _copy_zip_entry(src_zip, dst_zip, info)
+        os.replace(tmp_path, src_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _compose_stacked_thumbnail(image: Image.Image, max_size: int) -> Image.Image:
+    max_step = max(3, round(max_size * 0.045))
+    inner_budget = max(1, max_size - max_step * 2)
+    image.thumbnail((inner_budget, inner_budget), Image.Resampling.LANCZOS)
+    art = image if image.mode == "RGBA" else image.convert("RGBA")
+    w, h = art.size
+    step = max(3, min(max_step, round(max(w, h) * 0.048)))
+    cw = w + step * 2
+    ch = h + step * 2
+    border_w = max(1, round(max(cw, ch) * 0.008))
+    radius = max(2, round(max(cw, ch) * 0.018))
+
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle(
+        [step * 2, 0, cw - 1, h - 1],
+        radius=radius,
+        fill=(196, 202, 212, 255),
+        outline=(45, 50, 62, 255),
+        width=border_w,
+    )
+    draw.rounded_rectangle(
+        [step, step, cw - step - 1, h + step - 1],
+        radius=radius,
+        fill=(232, 236, 244, 255),
+        outline=(45, 50, 62, 255),
+        width=border_w,
+    )
+    canvas.paste(art, (0, step * 2))
+    draw.rectangle(
+        [0, step * 2, w - 1, ch - 1],
+        outline=(35, 40, 50, 255),
+        width=border_w,
+    )
+    return canvas
+
+
+def encode_preview_thumbnail(
+    pixels: np.ndarray,
+    *,
+    max_size: int = _THUMBNAIL_MAX_SIZE,
+) -> bytes:
+    """Encode an RGB or RGBA image as a stacked-pages 256-color PNG-8 preview.
+
+    Preserves the artwork's aspect ratio behind two stepped top/right page cards
+    on a transparent canvas so Windows Explorer renders clean corners on both
+    Light and Dark themes.
+
+    Args:
+        pixels: Image uint8 array of shape (H, W, 3) or (H, W, 4).
+        max_size: Maximum output canvas edge in pixels (must be >= 16).
+
+    Returns:
+        Compact PNG-8 bytes with alpha transparency (tRNS).
+
+    Raises:
+        ValueError: If pixels does not have 3 or 4 channels or max_size < 16.
+    """
+    if max_size < 16:
+        raise ValueError(f"max_size must be >= 16, got {max_size}")
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+        raise ValueError(
+            f"Expected (H, W, 3) or (H, W, 4) pixel array, got shape {pixels.shape}"
+        )
+    src_mode = "RGBA" if pixels.shape[2] == 4 else "RGB"
+    framed = _compose_stacked_thumbnail(
+        Image.fromarray(pixels, mode=src_mode), max_size
+    )
+    quantized = framed.quantize(
+        colors=256,
+        method=Image.Quantize.FASTOCTREE,
+        dither=Image.Dither.FLOYDSTEINBERG,
+    )
+    buf = io.BytesIO()
+    quantized.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
 def update_manifest(archive_path: Path, manifest: ArchiveManifest) -> None:
     """Rewrite manifest.json inside an existing .packng archive without re-encoding layers.
 
-    Copies all layer, metadata, and thumbnail ZIP entries byte-for-byte into a
-    temporary archive and atomically replaces archive_path.
+    Preserves any preview preamble and copies all layer and metadata ZIP entries
+    byte-for-byte into a temporary archive before atomically replacing archive_path.
 
     Args:
         archive_path: Path to the existing .packng archive.
@@ -1034,28 +1222,46 @@ def update_manifest(archive_path: Path, manifest: ArchiveManifest) -> None:
     """
     resolved = archive_path.resolve()
     tmp_path = resolved.with_suffix(resolved.suffix + ".manifest.tmp")
-    new_json = manifest.to_json_bytes()
-    try:
-        with (
-            zipfile.ZipFile(resolved, mode="r") as src_zip,
-            zipfile.ZipFile(
-                tmp_path,
-                mode="w",
-                compression=zipfile.ZIP_STORED,
-                allowZip64=True,
-            ) as dst_zip,
-        ):
-            dst_zip.writestr("PACKNG_FORMAT", FORMAT_MAGIC)
-            dst_zip.writestr("manifest.json", new_json)
-            for info in src_zip.infolist():
-                if info.filename in ("PACKNG_FORMAT", "manifest.json"):
-                    continue
-                dst_zip.writestr(info.filename, src_zip.read(info.filename))
-        os.replace(tmp_path, resolved)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    with zipfile.ZipFile(resolved, mode="r") as src_zip:
+        preamble = _read_zip_preamble(resolved, src_zip)
+    _rewrite_archive_zip(
+        resolved,
+        tmp_path,
+        preamble=preamble,
+        manifest_bytes=manifest.to_json_bytes(),
+    )
+
+
+def update_archive_thumbnail(
+    archive_path: Path,
+    pixels: np.ndarray,
+    *,
+    max_size: int = _THUMBNAIL_MAX_SIZE,
+) -> int:
+    """Replace an archive's Explorer preview preamble without re-encoding any layers.
+
+    Also strips any legacy inner thumbnail.png or thumbnail.jpg ZIP entry to avoid
+    duplicate storage, and notifies Windows Explorer to refresh its cached preview.
+
+    Args:
+        archive_path: Path to the existing .packng archive.
+        pixels: RGB or RGBA uint8 pixel array to encode as the stacked preview.
+        max_size: Maximum output preview canvas edge in pixels.
+
+    Returns:
+        Byte length of the newly written preview preamble.
+    """
+    resolved = archive_path.resolve()
+    thumb_bytes = encode_preview_thumbnail(pixels, max_size=max_size)
+    tmp_path = resolved.with_suffix(resolved.suffix + ".thumb.tmp")
+    _rewrite_archive_zip(
+        resolved,
+        tmp_path,
+        preamble=thumb_bytes,
+        drop_names=frozenset(_LEGACY_THUMBNAIL_ENTRIES),
+    )
+    notify_file_updated(resolved)
+    return len(thumb_bytes)
 
 
 def verify_archive(archive_path: Path) -> int:
@@ -1343,7 +1549,7 @@ def _factorize_and_encode_scene(
         factorized, config, on_layer=on_layer
     )
     thumb_bytes = (
-        _build_thumbnail_png(factorized)
+        _build_thumbnail_bytes(factorized)
         if scene_idx == 0 and config.include_thumbnail
         else None
     )
@@ -1472,24 +1678,25 @@ def _encode_scene_layers(
     return encoded_all[0], encoded_all[1:]
 
 
-def _build_thumbnail_png(scene: FactorizedScene) -> bytes:
+def _build_thumbnail_bytes(scene: FactorizedScene) -> bytes:
+    default_idx = infer_default_variant_index(
+        scene.controls, len(scene.variant_layer_ids)
+    )
+    variant_idx = default_idx if default_idx is not None else 0
     canvas = scene.base_patch.pixels.copy()
     patch_map = {p.layer_id: p for p in scene.delta_patches}
-    for lid in scene.variant_layer_ids[0]:
-        patch = patch_map[lid]
+    ordered_patches = sorted(
+        (patch_map[lid] for lid in scene.variant_layer_ids[variant_idx]),
+        key=lambda item: item.z_order,
+    )
+    for patch in ordered_patches:
         bbox = patch.bbox
         region = canvas[bbox.y : bbox.y + bbox.height, bbox.x : bbox.x + bbox.width]
         if patch.mask is None:
             region[:, :, :] = patch.pixels
         else:
             cv2.copyTo(patch.pixels, patch.mask.view(np.uint8), region)
-
-    mode = "RGBA" if canvas.shape[2] == 4 else "RGB"
-    thumb = Image.fromarray(canvas, mode=mode)
-    thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    thumb.save(buf, format="PNG", compress_level=6)
-    return buf.getvalue()
+    return encode_preview_thumbnail(canvas)
 
 
 def _patch_to_ora_rgba(
