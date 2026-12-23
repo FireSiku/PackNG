@@ -225,14 +225,14 @@ class ArchiveCompositor:
         mt_jxl_jobs = [
             job
             for job in jobs
-            if job[0].codec == "jxl-lossless"
+            if job[0].codec in ("jxl-lossless", "jxl-jpeg")
             and (job[0].bbox.area >= JXL_LARGE_LAYER_AREA or len(jobs) <= 2)
         ]
         pool_jobs = [
             job
             for job in jobs
             if not (
-                job[0].codec == "jxl-lossless"
+                job[0].codec in ("jxl-lossless", "jxl-jpeg")
                 and (job[0].bbox.area >= JXL_LARGE_LAYER_AREA or len(jobs) <= 2)
             )
         ]
@@ -391,13 +391,27 @@ class ArchiveCompositor:
             if cached_rgba is not None:
                 return cached_rgba
 
-        entries = self._prefetch_layers(scene, [scene.base_layer, *ordered])
-        base_entry = entries[scene.base_layer.layer_id]
-        if base_entry.rgba_pixels is None:
-            raise ValueError(f"Base layer {scene.base_layer.layer_id} must be dense RGBA")
-
-        canvas = base_entry.rgba_pixels.copy()
-        _blit_layers_onto_canvas(canvas, ordered, entries)
+        full_opaque_idx = _find_topmost_full_opaque_index(scene, ordered)
+        if full_opaque_idx is not None:
+            needed_layers = ordered[full_opaque_idx:]
+            entries = self._prefetch_layers(scene, needed_layers)
+            top_base = entries[needed_layers[0].layer_id]
+            if top_base.rgba_pixels is None:
+                raise ValueError(
+                    f"Opaque full-canvas layer {needed_layers[0].layer_id} must be dense RGBA"
+                )
+            canvas = top_base.rgba_pixels.copy()
+            if len(needed_layers) > 1:
+                _blit_layers_onto_canvas(canvas, needed_layers[1:], entries)
+        else:
+            entries = self._prefetch_layers(scene, [scene.base_layer, *ordered])
+            base_entry = entries[scene.base_layer.layer_id]
+            if base_entry.rgba_pixels is None:
+                raise ValueError(
+                    f"Base layer {scene.base_layer.layer_id} must be dense RGBA"
+                )
+            canvas = base_entry.rgba_pixels.copy()
+            _blit_layers_onto_canvas(canvas, ordered, entries)
 
         with self._cache_lock:
             self._composite_cache.put(comp_key, canvas, int(canvas.nbytes))
@@ -1313,6 +1327,19 @@ def render_highlight_rgba(
             np.copyto(rgba_u32[py0:py1, px0:px1], bd_u32, where=border_sub)
 
     return rgba
+
+
+def _find_topmost_full_opaque_index(
+    scene: SceneSpec, ordered_layers: list[LayerSpec]
+) -> int | None:
+    """Return index of the highest full-canvas opaque layer that occludes the base."""
+    w, h = scene.canvas.width, scene.canvas.height
+    for idx in range(len(ordered_layers) - 1, -1, -1):
+        lyr = ordered_layers[idx]
+        b = lyr.bbox
+        if lyr.mode == "opaque" and b.x == 0 and b.y == 0 and b.width == w and b.height == h:
+            return idx
+    return None
 
 
 def _blit_layers_onto_canvas(

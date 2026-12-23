@@ -232,3 +232,13 @@ When `codec == "jxl-lossless"`, each layer references a standard lossless 8-bit 
 - `mode == "opaque"`: Full lossless 8-bit RGB or RGBA JPEG XL codestream (used for `base_layer`).
 - `mode == "alpha_key"`: Lossless 8-bit RGBA JPEG XL codestream where every active pixel has `alpha == 255` and inactive pixels are zeroed `(0, 0, 0, 0)`.
 - `mode == "masked_copy"`: Lossless 8-bit RGB or RGBA JPEG XL codestream paired with a 1-bit lossless JPEG XL mask at `layer.mask_path` (`layers/<layer_id>.mask.jxl`) where non-zero mask pixels indicate replacement.
+
+---
+
+## 7. Lossless JPEG-to-JXL Transcoded Layer Format (`codec = "jxl-jpeg"`)
+
+When `codec == "jxl-jpeg"`, each layer references a lossless JPEG XL container (`layers/<layer_id>.jxl`) containing a bit-exact JPEG reconstruction box (`jbrd`) transcoded directly from the original JPEG file's DCT coefficients without decoding to raw pixels:
+
+- `mode == "opaque"` only (`mask_path == null`), covering the full scene canvas (`bbox = (0, 0, width, height)`).
+- Decoding reconstructs the exact original JPEG bytes via JPEG XL JPEG-reconstruction (`jpegxl_decode_jpeg`) and decodes those bytes to canonical 8-bit RGB pixels, preserving bit-exact SHA-256 verification and exact original `.jpg` bitstream fidelity.
+- Used automatically (when `jpeg_transcode` is enabled) for 1-variant JPEG singletons and multi-variant all-JPEG scenes where pixel-level layering would regress in size, while retaining all inferred `controls` metadata.

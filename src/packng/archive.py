@@ -42,6 +42,7 @@ from packng.codecs import (
     encode_zstf,
     expand_base_to_rgba,
     resolved_jxl_effort,
+    try_encode_jxl_jpeg,
 )
 
 if TYPE_CHECKING:
@@ -69,6 +70,7 @@ from packng.models import (
     FORMAT_VERSION,
     ArchiveManifest,
     BatchItemResult,
+    BBox,
     CanvasSpec,
     ControlGroup,
     CuratedDuplicate,
@@ -88,6 +90,7 @@ logger = logging.getLogger(__name__)
 
 _STREAM_ZIP_SCENE_WINDOW: int = 5
 _THUMBNAIL_MAX_SIZE: int = 384
+_JXL_JPEG_RAW_BLOAT_RATIO: int = 8
 _PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC: bytes = b"\xff\xd8\xff"
 _LEGACY_THUMBNAIL_ENTRIES: tuple[str, ...] = ("thumbnail.jpg", "thumbnail.png")
@@ -454,13 +457,34 @@ class PackngArchive:
         variant = scene.variants[variant_idx]
         layer_map = scene.layer_map()
 
-        base_pixels, _ = self.decode_layer(scene.base_layer)
-        canvas = base_pixels.copy()
-
         ordered_layers = sorted(
             (layer_map[lid] for lid in variant.layer_ids),
             key=lambda item: item.z_order,
         )
+        w, h = scene.canvas.width, scene.canvas.height
+        full_opaque_idx = next(
+            (
+                idx
+                for idx in range(len(ordered_layers) - 1, -1, -1)
+                if ordered_layers[idx].mode == "opaque"
+                and ordered_layers[idx].bbox.x == 0
+                and ordered_layers[idx].bbox.y == 0
+                and ordered_layers[idx].bbox.width == w
+                and ordered_layers[idx].bbox.height == h
+            ),
+            None,
+        )
+        if full_opaque_idx is not None:
+            top_pixels, _ = self.decode_layer(ordered_layers[full_opaque_idx])
+            canvas = top_pixels.copy()
+            for layer in ordered_layers[full_opaque_idx + 1 :]:
+                patch, mask = self.decode_layer(layer)
+                apply_layer_to_canvas(canvas, layer, patch, mask)
+            return canvas
+
+        base_pixels, _ = self.decode_layer(scene.base_layer)
+        canvas = base_pixels.copy()
+
         for layer in ordered_layers:
             patch, mask = self.decode_layer(layer)
             apply_layer_to_canvas(canvas, layer, patch, mask)
@@ -563,7 +587,7 @@ class PackngArchive:
             mt_jxl_items = [
                 it
                 for it in raw_items
-                if it[0].codec == "jxl-lossless"
+                if it[0].codec in ("jxl-lossless", "jxl-jpeg")
                 and (
                     it[0].bbox.area >= JXL_LARGE_LAYER_AREA
                     or len(raw_items) <= 2
@@ -573,7 +597,7 @@ class PackngArchive:
                 it
                 for it in raw_items
                 if not (
-                    it[0].codec == "jxl-lossless"
+                    it[0].codec in ("jxl-lossless", "jxl-jpeg")
                     and (
                         it[0].bbox.area >= JXL_LARGE_LAYER_AREA
                         or len(raw_items) <= 2
@@ -2015,6 +2039,103 @@ class _SceneEncodeCallbacks:
     on_layer: Callable[[int, int], None] | None = None
 
 
+def _try_encode_scene_jxl_jpeg(
+    scene: FactorizedScene,
+    config: PackConfig,
+    on_layer: Callable[[int, int], None] | None = None,
+) -> tuple[_EncodedLayerResult, list[_EncodedLayerResult], tuple[tuple[str, ...], ...]] | None:
+    """Transcode an all-JPEG scene into lossless opaque ``jxl-jpeg`` layers.
+
+    Variant 0 becomes ``base_layer`` and variants 1..N-1 become full-canvas opaque
+    residual layers so zero duplicate storage occurs while preserving inferred controls.
+    Returns None if any variant cannot be transcoded losslessly without expansion.
+    """
+    variants = scene.variants
+    num_variants = len(variants)
+    if num_variants == 0:
+        return None
+
+    width, height = scene.canvas.width, scene.canvas.height
+    full_bbox = BBox(0, 0, width, height)
+    pixel_count = width * height
+    scene_id = scene.scene_id
+    all_var_tuple = tuple(range(num_variants))
+
+    pool_workers, nested_threads = _resolve_encode_worker_budget(config, num_variants)
+    use_pool = num_variants > 1 and pool_workers > 1
+    jxl_threads = (
+        nested_threads
+        if use_pool
+        else (config.zstd_workers if config.zstd_workers > 0 else 0)
+    )
+
+    def _transcode_one(v_idx: int) -> _EncodedLayerResult | None:
+        raw_jpg = variants[v_idx].abs_path.read_bytes()
+        jxl_bytes = try_encode_jxl_jpeg(raw_jpg, numthreads=jxl_threads)
+        if jxl_bytes is None:
+            return None
+        if v_idx == 0:
+            lid = f"{scene_id}_base"
+            role: str = "base"
+            z_ord = -1
+            sup = all_var_tuple
+        else:
+            lid = f"{scene_id}_L{v_idx:04d}"
+            role = "residual"
+            z_ord = v_idx - 1
+            sup = (v_idx,)
+        spec = LayerSpec(
+            layer_id=lid,
+            layer_type="copy",
+            role=role,  # type: ignore[arg-type]
+            codec="jxl-jpeg",
+            mode="opaque",
+            path=f"layers/{lid}.jxl",
+            mask_path=None,
+            bbox=full_bbox,
+            z_order=z_ord,
+            pixel_count=pixel_count,
+            compressed_bytes=len(jxl_bytes),
+            support_variants=sup,
+        )
+        return _EncodedLayerResult(spec=spec, payload=jxl_bytes, mask_payload=None)
+
+    results: list[_EncodedLayerResult | None] = [None] * num_variants
+    if not use_pool:
+        for v_idx in range(num_variants):
+            res = _transcode_one(v_idx)
+            if res is None:
+                return None
+            results[v_idx] = res
+            if on_layer is not None:
+                on_layer(v_idx + 1, num_variants)
+    else:
+        if on_layer is not None:
+            on_layer(0, num_variants)
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            fut_to_idx = {
+                pool.submit(_transcode_one, v_idx): v_idx
+                for v_idx in range(num_variants)
+            }
+            for fut in as_completed(fut_to_idx):
+                v_idx = fut_to_idx[fut]
+                res = fut.result()
+                results[v_idx] = res
+                done_count += 1
+                if on_layer is not None:
+                    on_layer(done_count, num_variants)
+        if any(item is None for item in results):
+            return None
+
+    encoded_all = [item for item in results if item is not None]
+    variant_layer_ids = tuple(
+        () if v_idx == 0 else (encoded_all[v_idx].spec.layer_id,)
+        for v_idx in range(num_variants)
+    )
+    return encoded_all[0], encoded_all[1:], variant_layer_ids
+
+
 def _factorize_and_encode_scene(
     scene_idx: int,
     scene_input: SceneInput,
@@ -2034,9 +2155,49 @@ def _factorize_and_encode_scene(
         pre_scan=pre_scan,
         on_progress=on_factorize,
     )
-    encoded_base, encoded_deltas = _encode_scene_layers(
-        factorized, config, on_layer=on_layer
+    all_jpeg = bool(factorized.variants) and all(
+        v.source_format.upper() == "JPEG" for v in factorized.variants
     )
+    variant_layer_ids = factorized.variant_layer_ids
+    encoded_base: _EncodedLayerResult | None = None
+    encoded_deltas: list[_EncodedLayerResult] = []
+
+    if config.jpeg_transcode and all_jpeg:
+        source_jpg_bytes = sum(v.file_size for v in factorized.variants)
+        raw_layer_bytes = (
+            factorized.base_patch.pixel_count
+            + sum(p.pixel_count for p in factorized.delta_patches)
+        ) * factorized.canvas.storage_channels
+        if len(factorized.variants) == 1 or (
+            raw_layer_bytes > source_jpg_bytes * _JXL_JPEG_RAW_BLOAT_RATIO
+        ):
+            jxl_res = _try_encode_scene_jxl_jpeg(
+                factorized, config, on_layer=on_layer
+            )
+            if jxl_res is not None:
+                encoded_base, encoded_deltas, variant_layer_ids = jxl_res
+
+    if encoded_base is None:
+        encoded_base, encoded_deltas = _encode_scene_layers(
+            factorized, config, on_layer=on_layer
+        )
+        if config.jpeg_transcode and all_jpeg and len(factorized.variants) > 1:
+            source_jpg_bytes = sum(v.file_size for v in factorized.variants)
+            encoded_bytes = encoded_base.spec.compressed_bytes + sum(
+                d.spec.compressed_bytes for d in encoded_deltas
+            )
+            if encoded_bytes >= source_jpg_bytes:
+                jxl_res = _try_encode_scene_jxl_jpeg(factorized, config)
+                if jxl_res is not None:
+                    jxl_base, jxl_deltas, jxl_vids = jxl_res
+                    jxl_bytes = jxl_base.spec.compressed_bytes + sum(
+                        d.spec.compressed_bytes for d in jxl_deltas
+                    )
+                    if jxl_bytes < encoded_bytes:
+                        encoded_base = jxl_base
+                        encoded_deltas = jxl_deltas
+                        variant_layer_ids = jxl_vids
+
     thumb_bytes = (
         _build_thumbnail_bytes(factorized)
         if scene_idx == 0 and config.include_thumbnail
@@ -2049,7 +2210,7 @@ def _factorize_and_encode_scene(
         encoded_base=encoded_base,
         encoded_deltas=tuple(encoded_deltas),
         variants=factorized.variants,
-        variant_layer_ids=factorized.variant_layer_ids,
+        variant_layer_ids=variant_layer_ids,
         controls=factorized.controls,
         thumb_bytes=thumb_bytes,
     )

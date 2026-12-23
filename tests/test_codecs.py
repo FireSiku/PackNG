@@ -315,3 +315,57 @@ def test_zstf_forward_fill_masked_predictors_roundtrip_and_compress_swiss_cheese
     # Forward-fill predictors shrink Swiss-cheese gradient substantially vs zero-fill PRED_NONE
     assert len(blob_sub) < len(blob_none) * 0.75
     assert len(blob_up) < len(blob_none) * 0.75
+
+
+def test_jxl_jpeg_transcode_reconstructs_exact_jpeg_bytes_and_pixels() -> None:
+    """Lossless jxl-jpeg preserves original JPEG bytes, exact RGB pixels, and handles errors."""
+    import io
+
+    from PIL import Image
+
+    from packng.codecs import (
+        decode_jxl_jpeg_bytes,
+        decode_jxl_jpeg_layer,
+        decode_layer_compact,
+        encode_jxl_jpeg,
+        try_encode_jxl_jpeg,
+    )
+    from packng.models import BBox, LayerSpec
+
+    rng = np.random.default_rng(13579)
+    arr = rng.integers(30, 225, size=(128, 160, 3), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=85)
+    raw_jpg = buf.getvalue()
+
+    jxl_bytes = encode_jxl_jpeg(raw_jpg)
+    assert len(jxl_bytes) < len(raw_jpg)
+    assert try_encode_jxl_jpeg(raw_jpg) == jxl_bytes
+    assert decode_jxl_jpeg_bytes(jxl_bytes) == raw_jpg
+    assert try_encode_jxl_jpeg(b"not-a-valid-jpeg") is None
+
+    expected_rgb = np.asarray(Image.open(io.BytesIO(raw_jpg)).convert("RGB"))
+    dec_rgb, dec_mask = decode_jxl_jpeg_layer(jxl_bytes, mode="opaque")
+    assert dec_mask is None
+    assert np.array_equal(dec_rgb, expected_rgb)
+
+    spec = LayerSpec(
+        layer_id="S000_base",
+        layer_type="copy",
+        role="base",
+        codec="jxl-jpeg",
+        mode="opaque",
+        path="layers/S000_base.jxl",
+        mask_path=None,
+        bbox=BBox(0, 0, 160, 128),
+        z_order=-1,
+        pixel_count=160 * 128,
+        compressed_bytes=len(jxl_bytes),
+        support_variants=(0,),
+    )
+    compact = decode_layer_compact(spec, jxl_bytes, None, (160, 128))
+    assert compact.rgba_pixels is not None
+    assert np.array_equal(compact.rgba_pixels[:, :, :3], expected_rgb)
+
+    with pytest.raises(ValueError, match="opaque"):
+        decode_jxl_jpeg_layer(jxl_bytes, mode="masked_copy")

@@ -637,6 +637,101 @@ def decode_jxl_layer(
     raise ValueError(f"Unsupported JXL layer mode: {mode!r}")
 
 
+def encode_jxl_jpeg(raw_jpeg: bytes, numthreads: int = 1) -> bytes:
+    """Losslessly transcode raw JPEG file bytes into a JPEG XL container.
+
+    Preserves the exact JPEG bitstream (reconstructible byte-for-byte via
+    ``decode_jxl_jpeg_bytes``) while typically shrinking file size by 15-25%.
+
+    Args:
+        raw_jpeg: Complete original JPEG file bytes.
+        numthreads: libjxl thread count (1 for outer thread pool, 0 for auto).
+
+    Returns:
+        JPEG XL container bytes containing the lossless JPEG reconstruction box.
+
+    Raises:
+        RuntimeError: If imagecodecs is unavailable or rejects the JPEG bitstream.
+    """
+    _require_imagecodecs()
+    return bytes(
+        imagecodecs.jpegxl_encode_jpeg(
+            raw_jpeg,
+            usecontainer=True,
+            numthreads=numthreads,
+        )
+    )
+
+
+def try_encode_jxl_jpeg(raw_jpeg: bytes, numthreads: int = 1) -> bytes | None:
+    """Attempt lossless JPEG-to-JXL transcoding, returning None if unsupported.
+
+    Args:
+        raw_jpeg: Complete original JPEG file bytes.
+        numthreads: libjxl thread count (1 for outer thread pool, 0 for auto).
+
+    Returns:
+        Transcoded JPEG XL bytes if smaller than or equal to ``raw_jpeg``,
+        otherwise None so callers can fall back cleanly to pixel-level encoding.
+    """
+    if imagecodecs is None or not hasattr(imagecodecs, "jpegxl_encode_jpeg"):
+        return None
+    try:
+        jxl_bytes = bytes(
+            imagecodecs.jpegxl_encode_jpeg(
+                raw_jpeg,
+                usecontainer=True,
+                numthreads=numthreads,
+            )
+        )
+    except (RuntimeError, ValueError):
+        return None
+    return jxl_bytes if len(jxl_bytes) <= len(raw_jpeg) else None
+
+
+def decode_jxl_jpeg_bytes(payload: bytes, numthreads: int = 1) -> bytes:
+    """Reconstruct exact original JPEG file bytes from a ``jxl-jpeg`` payload.
+
+    Args:
+        payload: JPEG XL container bytes produced by ``encode_jxl_jpeg``.
+        numthreads: libjxl thread count (1 for worker pool, 0 for auto).
+
+    Returns:
+        Bit-identical original JPEG file bytes.
+    """
+    _require_imagecodecs()
+    return bytes(imagecodecs.jpegxl_decode_jpeg(payload, numthreads=numthreads))
+
+
+def decode_jxl_jpeg_layer(
+    payload: bytes,
+    mode: str,
+    numthreads: int = 1,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Decode a ``jxl-jpeg`` opaque layer to exact canonical 8-bit RGB pixels.
+
+    Reconstructs the original JPEG bytes first and decodes through Pillow so the
+    resulting RGB array matches ``load_image()`` bit-for-bit for SHA-256 verification.
+
+    Args:
+        payload: JPEG XL container bytes produced by ``encode_jxl_jpeg``.
+        mode: Layer mode (must be ``"opaque"``).
+        numthreads: libjxl thread count (1 for worker pool, 0 for auto).
+
+    Returns:
+        Tuple of (RGB uint8 array of shape (H, W, 3), None).
+
+    Raises:
+        ValueError: If mode is not ``"opaque"``.
+    """
+    if mode != "opaque":
+        raise ValueError(f"jxl-jpeg layers only support opaque mode, got {mode!r}")
+    raw_jpeg = decode_jxl_jpeg_bytes(payload, numthreads=numthreads)
+    with Image.open(io.BytesIO(raw_jpeg)) as im:
+        pixels = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+    return pixels, None
+
+
 def expand_base_to_rgba(pixels: np.ndarray) -> np.ndarray:
     """Convert an RGB or RGBA base canvas to a contiguous (H, W, 4) RGBA uint8 array.
 
@@ -682,6 +777,10 @@ def decode_layer_pixels(
     elif layer.codec == "jxl-lossless":
         pixels, mask = decode_jxl_layer(
             payload, mask_bytes, layer.mode, numthreads=jxl_threads
+        )
+    elif layer.codec == "jxl-jpeg":
+        pixels, mask = decode_jxl_jpeg_layer(
+            payload, layer.mode, numthreads=jxl_threads
         )
     else:
         raise ValueError(f"Unsupported layer codec: {layer.codec!r}")
@@ -730,6 +829,13 @@ def decode_layer_compact(
     elif layer.codec == "jxl-lossless":
         pix, msk = decode_jxl_layer(
             payload, mask_bytes, layer.mode, numthreads=jxl_threads
+        )
+        compact = compact_pixels_to_rgba_layer(
+            pix, msk, layer.bbox.x, layer.bbox.y, canvas_dims
+        )
+    elif layer.codec == "jxl-jpeg":
+        pix, msk = decode_jxl_jpeg_layer(
+            payload, layer.mode, numthreads=jxl_threads
         )
         compact = compact_pixels_to_rgba_layer(
             pix, msk, layer.bbox.x, layer.bbox.y, canvas_dims

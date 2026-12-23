@@ -14,8 +14,18 @@ import orjson
 FORMAT_MAGIC: bytes = b"PACKNG/1\n"
 FORMAT_VERSION: int = 1
 
-CodecName = Literal["zstd-filtered", "png", "jxl-lossless"]
-SUPPORTED_CODECS: tuple[CodecName, ...] = ("zstd-filtered", "png", "jxl-lossless")
+CodecName = Literal["zstd-filtered", "png", "jxl-lossless", "jxl-jpeg"]
+SUPPORTED_CODECS: tuple[CodecName, ...] = (
+    "zstd-filtered",
+    "png",
+    "jxl-lossless",
+    "jxl-jpeg",
+)
+PRIMARY_PIXEL_CODECS: tuple[CodecName, ...] = (
+    "zstd-filtered",
+    "png",
+    "jxl-lossless",
+)
 LayerType = Literal["copy"]
 LayerRole = Literal["base", "shared", "residual", "fixup"]
 LayerMode = Literal["opaque", "masked_copy", "alpha_key"]
@@ -543,6 +553,7 @@ class PackConfig:
     include_thumbnail: bool = True
     verify_after_pack: bool = True
     fail_on_regression: bool = False
+    jpeg_transcode: bool = True
     dedupe_exact: bool = True
     dedupe_lower_res: bool = True
     dedupe_lossy_reencodes: bool = True
@@ -550,8 +561,8 @@ class PackConfig:
     temp_dir: str | None = None
 
     def __post_init__(self) -> None:
-        if self.codec not in SUPPORTED_CODECS:
-            raise ValueError(f"Unsupported codec: {self.codec!r}")
+        if self.codec not in PRIMARY_PIXEL_CODECS:
+            raise ValueError(f"Unsupported pack pixel codec: {self.codec!r}")
         if not 0.0 <= self.scene_diff_threshold <= 1.0:
             raise ValueError("scene_diff_threshold must be between 0.0 and 1.0")
         if not -1.0 <= self.scene_edge_threshold <= 1.0:

@@ -1031,3 +1031,101 @@ def test_streaming_pack_prioritizes_large_scene_zero_to_skip_preamble_rewrite(
     with PackngArchive(arc_path) as arc:
         assert arc.read_thumbnail() is not None
         assert arc.verify_all() == 10
+
+
+def test_jxl_jpeg_auto_transcodes_singleton_and_regressing_multivar_preserving_controls(
+    outputs_root: Path,
+) -> None:
+    """JPEG singletons and regressing multi-variant JPEG scenes fall back to lossless jxl-jpeg."""
+    from packng.viewer.compositor import ArchiveCompositor
+
+    rng = np.random.default_rng(24680)
+
+    # 1. Singleton JPEG: auto-transcodes to jxl-jpeg unless jpeg_transcode=False
+    sing_dir = outputs_root / "ds_jxl_jpeg_singleton"
+    sing_dir.mkdir(parents=True, exist_ok=True)
+    photo = rng.integers(20, 235, size=(256, 256, 3), dtype=np.uint8)
+    Image.fromarray(photo, mode="RGB").save(
+        sing_dir / "single.jpg", format="JPEG", quality=80
+    )
+
+    arc_jxl = outputs_root / "jxl_jpeg_singleton.packng"
+    arc_zst = outputs_root / "zstf_jpeg_singleton.packng"
+    stats_jxl = pack_inputs(
+        [sing_dir],
+        arc_jxl,
+        PackConfig(compression_level=6, include_thumbnail=False, verify_after_pack=True),
+    )
+    stats_zst = pack_inputs(
+        [sing_dir],
+        arc_zst,
+        PackConfig(
+            compression_level=6,
+            include_thumbnail=False,
+            jpeg_transcode=False,
+            verify_after_pack=True,
+        ),
+    )
+    assert stats_jxl.archive_bytes < stats_zst.archive_bytes
+    with PackngArchive(arc_jxl) as arc:
+        assert arc.manifest.scenes[0].base_layer.codec == "jxl-jpeg"
+        assert arc.verify_all() == 1
+    with PackngArchive(arc_zst) as arc:
+        assert arc.manifest.scenes[0].base_layer.codec == "zstd-filtered"
+
+    # 2. Multi-variant noisy low-bitrate JPEG scene: falls back to jxl-jpeg & keeps controls
+    multi_dir = outputs_root / "ds_jxl_jpeg_regressing_multi"
+    multi_dir.mkdir(parents=True, exist_ok=True)
+    base_bg = rng.integers(40, 210, size=(240, 240, 3), dtype=np.uint8)
+    for idx in range(4):
+        frame = base_bg.copy()
+        # Distinct corner square + independent subtle sensor noise so lossless ZSTF regresses
+        frame[20:90, 20 + idx * 40 : 75 + idx * 40] = (220 - idx * 40, 60 + idx * 35, 180)
+        noise = rng.integers(-6, 7, size=frame.shape, dtype=np.int16)
+        noisy = np.clip(frame.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        Image.fromarray(noisy, mode="RGB").save(
+            multi_dir / f"frame_{idx + 1:02d}.jpg", format="JPEG", quality=72
+        )
+
+    arc_m_jxl = outputs_root / "jxl_jpeg_multi_fallback.packng"
+    arc_m_zst = outputs_root / "zstf_jpeg_multi_nofallback.packng"
+    stats_m_jxl = pack_inputs(
+        [multi_dir],
+        arc_m_jxl,
+        PackConfig(
+            compression_level=6,
+            auto_split_scenes=False,
+            include_thumbnail=False,
+            verify_after_pack=True,
+        ),
+    )
+    stats_m_zst = pack_inputs(
+        [multi_dir],
+        arc_m_zst,
+        PackConfig(
+            compression_level=6,
+            auto_split_scenes=False,
+            include_thumbnail=False,
+            jpeg_transcode=False,
+            verify_after_pack=True,
+        ),
+    )
+    assert stats_m_jxl.archive_bytes < stats_m_jxl.source_bytes
+    assert stats_m_jxl.archive_bytes < stats_m_zst.archive_bytes * 0.5
+
+    with PackngArchive(arc_m_jxl) as arc:
+        sc = arc.manifest.scenes[0]
+        assert sc.base_layer.codec == "jxl-jpeg"
+        assert len(sc.layers) == 3
+        assert all(lyr.codec == "jxl-jpeg" and lyr.mode == "opaque" for lyr in sc.layers)
+        assert len(sc.controls) >= 1
+        assert arc.verify_all() == 4
+
+        comp = ArchiveCompositor(arc)
+        ctrl0 = sc.controls[0]
+        for opt in ctrl0.options:
+            res_img, sel = comp.render_selection(
+                0, {ctrl0.group_id: opt.option_id}, lock_to_originals=True
+            )
+            assert sel.is_exact is True
+            assert res_img.rgba_pixels.shape == (240, 240, 4)

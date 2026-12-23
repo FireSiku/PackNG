@@ -258,6 +258,11 @@ def _add_pack_options(parser: argparse.ArgumentParser) -> None:
         help="Return non-zero error if archive size >= total source size.",
     )
     parser.add_argument(
+        "--no-jpeg-transcode",
+        action="store_true",
+        help="Disable lossless jxl-jpeg fallback for JPEG singletons and regressing JPEG scenes.",
+    )
+    parser.add_argument(
         "--no-dedupe",
         action="store_true",
         help="Disable all duplicate curation (pack every input image including copies).",
@@ -303,6 +308,7 @@ def _config_from_args(args: argparse.Namespace) -> PackConfig:
         include_thumbnail=not bool(args.no_thumbnail),
         verify_after_pack=not bool(args.no_verify),
         fail_on_regression=bool(args.fail_on_regression),
+        jpeg_transcode=not bool(args.no_jpeg_transcode),
         dedupe_exact=not bool(args.no_dedupe),
         dedupe_lower_res=not bool(args.no_dedupe or args.no_dedupe_lower_res),
         dedupe_lossy_reencodes=not bool(args.no_dedupe or args.no_dedupe_lossy),
