@@ -180,6 +180,68 @@ QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
     border-radius: 4px;
     padding: 4px 8px;
 }
+QPushButton:disabled, QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: #1b1c20;
+    border-color: #2c2f37;
+    color: #636875;
+}
+QRadioButton, QCheckBox {
+    spacing: 8px;
+    color: #e6e8ec;
+}
+QRadioButton:disabled, QCheckBox:disabled {
+    color: #636875;
+}
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border-radius: 9px;
+    border: 2px solid #7c8496;
+    background-color: #1b1d22;
+}
+QRadioButton::indicator:hover {
+    border-color: #9cb0d1;
+}
+QRadioButton::indicator:checked {
+    border: 2px solid #4da3ff;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 #ffffff, stop:0.42 #ffffff, stop:0.48 #4da3ff, stop:1 #4da3ff
+    );
+}
+QRadioButton::indicator:disabled {
+    border: 2px solid #3a3e48;
+    background-color: #18191d;
+}
+QRadioButton::indicator:disabled:checked {
+    border: 2px solid #4d739e;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 #c8d9ee, stop:0.42 #c8d9ee, stop:0.48 #4d739e, stop:1 #4d739e
+    );
+}
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border: 2px solid #7c8496;
+    background-color: #1b1d22;
+}
+QCheckBox::indicator:hover {
+    border-color: #9cb0d1;
+}
+QCheckBox::indicator:checked {
+    border: 2px solid #7fc0ff;
+    background-color: #4da3ff;
+}
+QCheckBox::indicator:disabled {
+    border: 2px solid #3a3e48;
+    background-color: #18191d;
+}
+QCheckBox::indicator:disabled:checked {
+    border: 2px solid #5f86b5;
+    background-color: #4a78ad;
+}
 QProgressBar {
     background-color: #25272c;
     border: 1px solid #3a3d45;
@@ -640,19 +702,35 @@ class MoveSceneDialog(QDialog):
             "Add as an option in an existing radio group:", placement_box
         )
         self._rb_new_toggle = QRadioButton(
-            "Create a new On/Off Toggle (overrides view when enabled, restores selection when off)",
+            "Create a new On/Off Toggle",
             placement_box,
         )
         self._placement_group.addButton(self._rb_existing_group)
         self._placement_group.addButton(self._rb_new_toggle)
 
         self._target_group_combo = QComboBox(placement_box)
+        self._target_group_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self._rb_existing_group.toggled.connect(self._on_placement_mode_changed)
         self._rb_new_toggle.toggled.connect(self._on_placement_mode_changed)
 
+        combo_row = QHBoxLayout()
+        combo_row.setContentsMargins(26, 0, 0, 4)
+        combo_row.addWidget(self._target_group_combo)
+
+        toggle_hint = QLabel(
+            "Overrides the view when enabled and restores your previous selection when off.",
+            placement_box,
+        )
+        toggle_hint.setWordWrap(True)
+        toggle_hint.setContentsMargins(26, 0, 0, 0)
+        toggle_hint.setStyleSheet("color: #96a0b2; font-size: 11px;")
+
         placement_layout.addWidget(self._rb_existing_group)
-        placement_layout.addWidget(self._target_group_combo)
+        placement_layout.addLayout(combo_row)
         placement_layout.addWidget(self._rb_new_toggle)
+        placement_layout.addWidget(toggle_hint)
         layout.addWidget(placement_box)
 
         note = QLabel(
