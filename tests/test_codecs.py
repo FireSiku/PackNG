@@ -369,3 +369,62 @@ def test_jxl_jpeg_transcode_reconstructs_exact_jpeg_bytes_and_pixels() -> None:
 
     with pytest.raises(ValueError, match="opaque"):
         decode_jxl_jpeg_layer(jxl_bytes, mode="masked_copy")
+
+
+def test_jxl_gated_horizontal_forward_fill_fragmented_vs_solid_masks() -> None:
+    """JXL applies horizontal forward-fill only on fragmented masks and stays bit-exact."""
+    rng = np.random.default_rng(2027)
+    height, width = 128, 128
+    grad_x = np.linspace(130, 235, width, dtype=np.uint8)
+    grad_y = np.linspace(110, 215, height, dtype=np.uint8)
+    rgb = np.empty((height, width, 3), dtype=np.uint8)
+    rgb[:, :, 0] = grad_x[None, :]
+    rgb[:, :, 1] = grad_y[:, None]
+    rgb[:, :, 2] = 175
+
+    # 1. Fragmented Swiss-cheese RGB mask -> triggers horizontal forward-fill
+    frag_mask = rng.random((height, width)) < 0.55
+    frag_mask[:, :4] = False
+    frag_payload, frag_mask_bytes, frag_mode = encode_jxl_layer(
+        rgb, mask=frag_mask, effort=5
+    )
+    dec_frag, dec_frag_mask = decode_jxl_layer(
+        frag_payload, frag_mask_bytes, frag_mode
+    )
+    assert frag_mode == "masked_copy"
+    assert dec_frag_mask is not None
+    assert np.array_equal(dec_frag_mask, frag_mask)
+    assert np.array_equal(dec_frag[frag_mask], rgb[frag_mask])
+    assert bool(np.all(dec_frag[:, :4] == 0))
+    assert bool(np.any(dec_frag[~frag_mask] != 0))
+
+    # 2. Fragmented opaque RGBA mask -> alpha_key keeps alpha=0 on inactive pixels
+    rgba = np.empty((height, width, 4), dtype=np.uint8)
+    rgba[:, :, :3] = rgb
+    rgba[:, :, 3] = 255
+    ak_payload, ak_mask_bytes, ak_mode = encode_jxl_layer(
+        rgba, mask=frag_mask, effort=5
+    )
+    dec_ak, dec_ak_mask = decode_jxl_layer(ak_payload, ak_mask_bytes, ak_mode)
+    assert ak_mode == "alpha_key"
+    assert ak_mask_bytes is None
+    assert dec_ak_mask is not None
+    assert np.array_equal(dec_ak_mask, frag_mask)
+    assert np.array_equal(dec_ak[frag_mask], rgba[frag_mask])
+    assert bool(np.all(dec_ak[~frag_mask, 3] == 0))
+    assert bool(np.any(dec_ak[~frag_mask, :3] != 0))
+
+    # 3. Clean solid rectangle mask (low fragmentation) -> stays zero-filled
+    solid_mask = np.zeros((height, width), dtype=bool)
+    solid_mask[24:104, 24:104] = True
+    solid_payload, solid_mask_bytes, solid_mode = encode_jxl_layer(
+        rgb, mask=solid_mask, effort=5
+    )
+    dec_solid, dec_solid_mask = decode_jxl_layer(
+        solid_payload, solid_mask_bytes, solid_mode
+    )
+    assert solid_mode == "masked_copy"
+    assert dec_solid_mask is not None
+    assert np.array_equal(dec_solid_mask, solid_mask)
+    assert np.array_equal(dec_solid[solid_mask], rgb[solid_mask])
+    assert bool(np.all(dec_solid[~solid_mask] == 0))

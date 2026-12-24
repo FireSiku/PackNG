@@ -35,6 +35,7 @@ PRED_UP: int = 0x08
 
 _MT_THRESHOLD_BYTES: int = 1_048_576
 JXL_LARGE_LAYER_AREA: int = 1_000_000
+_JXL_FORWARD_FILL_EDGE_RATIO: float = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,8 +559,9 @@ def encode_jxl_layer(
         )
         return bytes(payload), None, "opaque"
 
-    work = np.where(mask[:, :, np.newaxis], pixels, np.uint8(0))
-    if channels == 4 and bool(np.all(pixels[:, :, 3][mask] == 255)):
+    is_alpha_key = channels == 4 and bool(np.all(pixels[:, :, 3][mask] == 255))
+    work = _prepare_jxl_masked_pixels(pixels, mask, is_alpha_key)
+    if is_alpha_key:
         payload = imagecodecs.jpegxl_encode(
             work,
             lossless=True,
@@ -865,6 +867,29 @@ def _validate_patch_inputs(pixels: np.ndarray, mask: np.ndarray | None) -> None:
                 f"Mask must be bool array of shape {pixels.shape[:2]}, "
                 f"got {mask.dtype} {mask.shape}"
             )
+
+
+def _prepare_jxl_masked_pixels(
+    pixels: np.ndarray, mask: np.ndarray, is_alpha_key: bool
+) -> np.ndarray:
+    """Prepare masked pixels for JXL Modular, gating horizontal forward-fill on fragmentation.
+
+    Clean solid masks compress better with zero-filled voids (no horizontal streaks
+    fighting JXL's 2D predictor), while fragmented masks (high perimeter-to-area ratio)
+    benefit strongly from horizontal forward-fill yielding zero West-predictor residuals.
+    """
+    active = int(np.count_nonzero(mask))
+    if active == mask.size:
+        return pixels
+    if active > 0:
+        h_edges = int(np.count_nonzero(mask[:, 1:] != mask[:, :-1]))
+        v_edges = int(np.count_nonzero(mask[1:, :] != mask[:-1, :]))
+        if (h_edges + v_edges) >= active * _JXL_FORWARD_FILL_EDGE_RATIO:
+            work = _fill_masked_pixels_for_predictor(pixels, mask, PRED_SUB)
+            if is_alpha_key:
+                work[~mask, 3] = 0
+            return work
+    return np.where(mask[:, :, np.newaxis], pixels, np.uint8(0))
 
 
 def _fill_masked_pixels_for_predictor(
