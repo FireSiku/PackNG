@@ -2164,18 +2164,35 @@ def _factorize_and_encode_scene(
 
     if config.jpeg_transcode and all_jpeg:
         source_jpg_bytes = sum(v.file_size for v in factorized.variants)
+        # Count full bbox area for dense patches (>= 33% fill, e.g. Swiss-cheese JPEG
+        # residuals) and active pixel_count for sparse combinatorial patches.
         raw_layer_bytes = (
-            factorized.base_patch.pixel_count
-            + sum(p.pixel_count for p in factorized.delta_patches)
+            factorized.base_patch.bbox.area
+            + sum(
+                p.bbox.area if p.pixel_count * 3 >= p.bbox.area else p.pixel_count
+                for p in factorized.delta_patches
+            )
         ) * factorized.canvas.storage_channels
-        if len(factorized.variants) == 1 or (
-            raw_layer_bytes > source_jpg_bytes * _JXL_JPEG_RAW_BLOAT_RATIO
+        if (
+            factorized.prefer_jxl_jpeg
+            or len(factorized.variants) == 1
+            or raw_layer_bytes > source_jpg_bytes * _JXL_JPEG_RAW_BLOAT_RATIO
         ):
             jxl_res = _try_encode_scene_jxl_jpeg(
                 factorized, config, on_layer=on_layer
             )
             if jxl_res is not None:
                 encoded_base, encoded_deltas, variant_layer_ids = jxl_res
+            elif factorized.prefer_jxl_jpeg:
+                # Libjxl declined transcoding; run full-res pixel factorization.
+                factorized = factorize_scene(
+                    scene_input,
+                    scene_id,
+                    replace(config, jpeg_transcode=False),
+                    pre_scan=pre_scan,
+                    on_progress=on_factorize,
+                )
+                variant_layer_ids = factorized.variant_layer_ids
 
     if encoded_base is None:
         encoded_base, encoded_deltas = _encode_scene_layers(

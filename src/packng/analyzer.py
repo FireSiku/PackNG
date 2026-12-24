@@ -17,6 +17,7 @@ from typing import TypeVar
 import cv2
 import networkx as nx
 import numpy as np
+from PIL import Image
 
 from packng.cache import ByteLRU
 from packng.io_image import (
@@ -64,6 +65,12 @@ _DEDUPE_MAX_ASPECT_REL_DIFF: float = 0.02
 _DEDUPE_MIN_LOSSY_DIM: int = 128
 _DEDUPE_COARSE_GRID: int = 16
 _WITNESS_MERGE_MIN_PIXEL_RATIO: float = 0.15
+_JXL_FASTPATH_MAX_EDGE: int = 1024
+_JXL_FASTPATH_MAX_CAPTURE_VARIANTS: int = 64
+_JXL_FASTPATH_BASE_L1_RATIO: float = 1.50
+_JXL_FASTPATH_EC_MIN_FRAC: float = 0.45
+_JXL_FASTPATH_EC_L1_RATIO: float = 0.90
+_JPEG_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg"})
 # Exact Holder upper bound on 16x16x3 squared L2 distance for any pair passing
 # _thumbs_pass_dedupe_screen (covers both RGB and mixed RGBA with safety margin).
 _DEDUPE_COARSE_MAX_DIST2: float = (
@@ -162,6 +169,7 @@ class SceneScanResult:
     ever_changed: np.ndarray
     reference_canvas: np.ndarray
     variants: tuple[ScannedVariantInfo, ...]
+    downsampled_frames: tuple[np.ndarray, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -227,6 +235,7 @@ class FactorizedScene:
     variants: tuple[ScannedVariantInfo, ...]
     variant_layer_ids: tuple[tuple[str, ...], ...]
     controls: tuple[ControlGroup, ...]
+    prefer_jxl_jpeg: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -870,10 +879,26 @@ def partition_and_scan_scenes(
     return results
 
 
+def _downsample_rgb_frame(pixels: np.ndarray, max_edge: int) -> np.ndarray:
+    """Return a contiguous RGB frame resized to fit within max_edge pixels."""
+    rgb = pixels[:, :, :3] if pixels.shape[2] == 4 else pixels
+    height, width = rgb.shape[:2]
+    longest = max(height, width)
+    if longest <= max_edge:
+        return np.ascontiguousarray(rgb)
+    scale = max_edge / float(longest)
+    ds_w = max(1, int(round(width * scale)))
+    ds_h = max(1, int(round(height * scale)))
+    return np.ascontiguousarray(
+        cv2.resize(rgb, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    )
+
+
 def scan_scene(
     scene_input: SceneInput,
     max_workers: int | None = None,
     on_progress: Callable[[float], None] | None = None,
+    capture_downsampled_max_edge: int | None = None,
 ) -> SceneScanResult:
     """Run Pass 1 parallel streaming scan to build the 1-bit active mask and metadata.
 
@@ -883,6 +908,9 @@ def scan_scene(
         scene_input: SceneInput holding images of identical dimensions.
         max_workers: Optional worker thread count for parallel decoding.
         on_progress: Optional callback receiving completion fraction in [0.0, 1.0].
+        capture_downsampled_max_edge: Optional max edge in pixels for capturing compact
+            RGB preview frames during scan (avoids re-decoding for fast-path control
+            inference on large JPEG scenes).
 
     Returns:
         SceneScanResult containing storage_channels, ever_changed mask, reference canvas,
@@ -898,26 +926,40 @@ def scan_scene(
 
     variants_info: list[ScannedVariantInfo | None] = [None] * len(entries)
     variants_info[0] = _to_scanned_info(0, first)
+    ds_frames: list[np.ndarray | None] | None = (
+        [None] * len(entries) if capture_downsampled_max_edge is not None else None
+    )
+    if ds_frames is not None and capture_downsampled_max_edge is not None:
+        ds_frames[0] = _downsample_rgb_frame(ref_pixels, capture_downsampled_max_edge)
     if on_progress is not None:
         on_progress(1.0 / max(1, len(entries)))
 
     if len(entries) > 1:
         workers = _resolve_io_workers(max_workers, len(entries) - 1)
 
-        def _scan_one(idx: int) -> tuple[int, ScannedVariantInfo, np.ndarray, bool]:
+        def _scan_one(
+            idx: int,
+        ) -> tuple[int, ScannedVariantInfo, np.ndarray, bool, np.ndarray | None]:
             loaded = load_image(entries[idx])
             diff = _pixels_differ_mask(loaded.pixels, ref_pixels)
             opaque = _is_opaque(loaded.pixels)
-            return idx, _to_scanned_info(idx, loaded), diff, opaque
+            ds_frame = (
+                _downsample_rgb_frame(loaded.pixels, capture_downsampled_max_edge)
+                if capture_downsampled_max_edge is not None
+                else None
+            )
+            return idx, _to_scanned_info(idx, loaded), diff, opaque, ds_frame
 
         done_count = 1
-        for idx, info, diff, opaque in _iter_parallel_bounded(
+        for idx, info, diff, opaque, ds_frame in _iter_parallel_bounded(
             range(1, len(entries)), _scan_one, workers
         ):
             if not opaque:
                 all_opaque = False
             ever_changed |= diff
             variants_info[idx] = info
+            if ds_frames is not None:
+                ds_frames[idx] = ds_frame
             done_count += 1
             if on_progress is not None:
                 on_progress(done_count / len(entries))
@@ -929,6 +971,11 @@ def scan_scene(
         else _ensure_rgba(ref_pixels)
     )
     final_variants = tuple(v for v in variants_info if v is not None)
+    final_ds = (
+        tuple(frame for frame in ds_frames if frame is not None)
+        if ds_frames is not None and all(frame is not None for frame in ds_frames)
+        else None
+    )
 
     return SceneScanResult(
         scene_input=scene_input,
@@ -936,6 +983,7 @@ def scan_scene(
         ever_changed=ever_changed,
         reference_canvas=ref_canvas,
         variants=final_variants,
+        downsampled_frames=final_ds,
     )
 
 
@@ -1280,6 +1328,188 @@ def _make_sub_progress(
     return _cb
 
 
+def _should_fastpath_jxl_jpeg(scan: SceneScanResult, config: PackConfig) -> bool:
+    """Return True when an all-JPEG multi-variant scene is guaranteed to use jxl-jpeg."""
+    if not config.jpeg_transcode or len(scan.variants) <= 1:
+        return False
+    if not all(v.source_format.upper() == "JPEG" for v in scan.variants):
+        return False
+
+    source_jpg_bytes = sum(v.file_size for v in scan.variants)
+    if source_jpg_bytes <= 0:
+        return False
+
+    height, width = scan.reference_canvas.shape[:2]
+    canvas_area = height * width
+    if canvas_area * scan.storage_channels < source_jpg_bytes:
+        return False
+
+    from packng.codecs import ZstfEncodeOptions, encode_zstf
+
+    stride = max(1, height // 256)
+    probe = np.ascontiguousarray(scan.reference_canvas[::stride, :, :])
+    probe_bytes = len(
+        encode_zstf(probe, None, ZstfEncodeOptions(level=1, workers=1))
+    )
+    est_base_bytes = probe_bytes * (height / float(probe.shape[0]))
+
+    scale = 1.2 if config.codec == "jxl-lossless" else 1.0
+    if est_base_bytes >= source_jpg_bytes * (_JXL_FASTPATH_BASE_L1_RATIO * scale):
+        return True
+
+    ec_frac = int(np.count_nonzero(scan.ever_changed)) / float(max(1, canvas_area))
+    return ec_frac >= _JXL_FASTPATH_EC_MIN_FRAC and (
+        est_base_bytes * (1.0 + ec_frac)
+        >= source_jpg_bytes * (_JXL_FASTPATH_EC_L1_RATIO * scale)
+    )
+
+
+def _extract_downsampled_masks_and_bboxes(
+    frames: tuple[np.ndarray, ...],
+    full_dims: tuple[int, int],
+    quantize_shift: int,
+    max_workers: int | None,
+) -> tuple[dict[int, int], dict[int, BBox]]:
+    """Run compact support extraction on downsampled frames and scale stats to full canvas."""
+    full_w, full_h = full_dims
+    ds_h, ds_w = frames[0].shape[:2]
+    num_variants = len(frames)
+
+    if quantize_shift > 0:
+        half = np.uint16(1 << (quantize_shift - 1))
+        work_frames = [
+            ((f.astype(np.uint16) + half) >> quantize_shift).astype(np.uint8)
+            for f in frames
+        ]
+    else:
+        work_frames = list(frames)
+
+    ref = work_frames[0]
+    ds_ec = np.zeros((ds_h, ds_w), dtype=bool)
+    for frame in work_frames[1:]:
+        ds_ec |= np.any(frame != ref, axis=2)
+
+    ys, xs = np.nonzero(ds_ec)
+    if ys.size == 0:
+        return {}, {}
+
+    data = np.empty((num_variants, ys.size), dtype=np.uint32)
+    for idx, frame in enumerate(work_frames):
+        sub = frame[ys, xs]
+        data[idx] = (
+            sub[:, 0].astype(np.uint32)
+            | (sub[:, 1].astype(np.uint32) << 8)
+            | (sub[:, 2].astype(np.uint32) << 16)
+        )
+
+    active = ActiveMatrix(
+        data=data,
+        ever_changed_ys=ys.astype(np.int32),
+        ever_changed_xs=xs.astype(np.int32),
+        used_memmap=False,
+    )
+    decomp = extract_base_and_supports(
+        active,
+        max_workers=max_workers,
+        run_store_budget_bytes=256 * 1024 * 1024,
+    )
+    if not decomp.mask_counts or decomp.run_store is None:
+        return {}, {}
+
+    run_store = decomp.run_store
+    num_masks = len(run_store.id_to_mask)
+    min_x = np.full(num_masks, ds_w, dtype=np.int32)
+    min_y = np.full(num_masks, ds_h, dtype=np.int32)
+    max_x = np.full(num_masks, -1, dtype=np.int32)
+    max_y = np.full(num_masks, -1, dtype=np.int32)
+
+    if run_store.cols.size > 0:
+        col_xs = active.ever_changed_xs[run_store.cols]
+        col_ys = active.ever_changed_ys[run_store.cols]
+        mids = run_store.mask_ids
+        np.minimum.at(min_x, mids, col_xs)
+        np.minimum.at(min_y, mids, col_ys)
+        np.maximum.at(max_x, mids, col_xs)
+        np.maximum.at(max_y, mids, col_ys)
+
+    scale_x = full_w / float(ds_w)
+    scale_y = full_h / float(ds_h)
+    area_scale = (full_w * full_h) / float(ds_w * ds_h)
+
+    scaled_counts: dict[int, int] = {}
+    scaled_bboxes: dict[int, BBox] = {}
+    for mid, mask_int in enumerate(run_store.id_to_mask):
+        raw_cnt = decomp.mask_counts.get(mask_int, 0)
+        if raw_cnt <= 0 or max_x[mid] < min_x[mid]:
+            continue
+        scaled_counts[mask_int] = max(1, int(round(raw_cnt * area_scale)))
+        x0 = max(0, min(full_w - 1, int(min_x[mid] * scale_x)))
+        y0 = max(0, min(full_h - 1, int(min_y[mid] * scale_y)))
+        x1 = max(x0 + 1, min(full_w, int(np.ceil((max_x[mid] + 1) * scale_x))))
+        y1 = max(y0 + 1, min(full_h, int(np.ceil((max_y[mid] + 1) * scale_y))))
+        scaled_bboxes[mask_int] = BBox(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+
+    return scaled_counts, scaled_bboxes
+
+
+def _load_downsampled_rgb_jpeg(path: Path, max_edge: int) -> np.ndarray:
+    """Decode a JPEG directly at reduced DCT scale via Pillow draft() and resize."""
+    with Image.open(path) as im:
+        width, height = im.size
+        longest = max(width, height)
+        if longest > max_edge:
+            scale = max_edge / float(longest)
+            ds_w = max(1, int(round(width * scale)))
+            ds_h = max(1, int(round(height * scale)))
+            im.draft("RGB", (ds_w, ds_h))
+        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    return _downsample_rgb_frame(rgb, max_edge)
+
+
+def _infer_controls_downsampled(
+    scan: SceneScanResult,
+    config: PackConfig,
+) -> list[ControlGroup]:
+    """Infer UI controls on <= 1024 px frames to avoid full-res patch extraction."""
+    frames = scan.downsampled_frames
+    if frames is None or len(frames) != len(scan.variants):
+        entries = scan.scene_input.images
+        workers = _resolve_io_workers(config.max_workers, len(entries))
+
+        def _load_ds(idx: int) -> tuple[int, np.ndarray]:
+            return idx, _load_downsampled_rgb_jpeg(
+                entries[idx].abs_path, _JXL_FASTPATH_MAX_EDGE
+            )
+
+        loaded_ds: list[np.ndarray | None] = [None] * len(entries)
+        for idx, frame in _iter_parallel_bounded(range(len(entries)), _load_ds, workers):
+            loaded_ds[idx] = frame
+        frames = tuple(frame for frame in loaded_ds if frame is not None)
+
+    full_w, full_h = scan.scene_input.width, scan.scene_input.height
+    mask_counts, mask_bboxes = _extract_downsampled_masks_and_bboxes(
+        frames,
+        (full_w, full_h),
+        quantize_shift=4,
+        max_workers=config.max_workers,
+    )
+    if not mask_counts:
+        mask_counts, mask_bboxes = _extract_downsampled_masks_and_bboxes(
+            frames,
+            (full_w, full_h),
+            quantize_shift=0,
+            max_workers=config.max_workers,
+        )
+
+    return infer_scene_controls(
+        num_variants=len(scan.variants),
+        mask_counts=mask_counts,
+        mask_bboxes=mask_bboxes,
+        relative_paths=[v.relative_path for v in scan.variants],
+        canvas_area=full_w * full_h,
+    )
+
+
 def factorize_scene(
     scene_input: SceneInput,
     scene_id: str,
@@ -1307,10 +1537,23 @@ def factorize_scene(
         sup_lo, sup_hi = 0.35, 0.80
         patch_lo, patch_hi = 0.80, 0.96
     else:
+        capture_ds_edge = (
+            _JXL_FASTPATH_MAX_EDGE
+            if (
+                config.jpeg_transcode
+                and 1 < len(scene_input.images) <= _JXL_FASTPATH_MAX_CAPTURE_VARIANTS
+                and all(
+                    im.abs_path.suffix.lower() in _JPEG_EXTENSIONS
+                    for im in scene_input.images
+                )
+            )
+            else None
+        )
         scan = scan_scene(
             scene_input,
             max_workers=config.max_workers,
             on_progress=_make_sub_progress(on_progress, 0.0, 0.25),
+            capture_downsampled_max_edge=capture_ds_edge,
         )
         mat_lo, mat_hi = 0.25, 0.50
         sup_lo, sup_hi = 0.50, 0.82
@@ -1344,6 +1587,32 @@ def factorize_scene(
             variants=scan.variants,
             variant_layer_ids=tuple(() for _ in range(num_variants)),
             controls=(),
+        )
+
+    if _should_fastpath_jxl_jpeg(scan, config):
+        controls = _infer_controls_downsampled(scan, config)
+        base_patch = RawLayerPatch(
+            layer_id=f"{scene_id}_base",
+            role="base",
+            z_order=-1,
+            bbox=BBox(0, 0, width, height),
+            pixels=scan.reference_canvas,
+            mask=None,
+            pixel_count=width * height,
+            support_variants=all_var_tuple,
+        )
+        if on_progress is not None:
+            on_progress(1.0)
+        return FactorizedScene(
+            scene_id=scene_id,
+            label=scene_input.label,
+            canvas=canvas_spec,
+            base_patch=base_patch,
+            delta_patches=(),
+            variants=scan.variants,
+            variant_layer_ids=tuple(() for _ in range(num_variants)),
+            controls=tuple(controls),
+            prefer_jxl_jpeg=True,
         )
 
     active = build_active_matrix(

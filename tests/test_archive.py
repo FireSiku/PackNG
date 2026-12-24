@@ -1129,3 +1129,63 @@ def test_jxl_jpeg_auto_transcodes_singleton_and_regressing_multivar_preserving_c
             )
             assert sel.is_exact is True
             assert res_img.rgba_pixels.shape == (240, 240, 4)
+
+
+def test_jxl_jpeg_fastpath_skips_fullres_delta_extraction_and_preserves_controls(
+    outputs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High-bloat multi-variant JPEG scenes infer controls via downsampled fast-path."""
+    import packng.analyzer as analyzer_mod
+    from packng.viewer.compositor import ArchiveCompositor
+
+    src_dir = outputs_root / "ds_jxl_jpeg_fastpath_hi_res"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(91919)
+    # 1280x960 noisy textured JPEGs (> 1024px) with 2x2 geometric toggles (red top, blue bottom)
+    base_bg = rng.integers(35, 220, size=(960, 1280, 3), dtype=np.uint8)
+    for top_on in (0, 1):
+        for bot_on in (0, 1):
+            frame = base_bg.copy()
+            if top_on:
+                frame[80:280, 180:520] = (230, 45, 45)
+            if bot_on:
+                frame[620:840, 700:1080] = (45, 90, 235)
+            noise = rng.integers(-6, 7, size=frame.shape, dtype=np.int16)
+            noisy = np.clip(frame.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+            Image.fromarray(noisy, mode="RGB").save(
+                src_dir / f"v_t{top_on}_b{bot_on}.jpg", format="JPEG", quality=70
+            )
+
+    def _forbid_fullres_active(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Full-res build_active_matrix should be skipped on fast-path")
+
+    monkeypatch.setattr(analyzer_mod, "build_active_matrix", _forbid_fullres_active)
+
+    arc_path = outputs_root / "jxl_jpeg_fastpath_hi_res.packng"
+    stats = pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(
+            compression_level=6,
+            auto_split_scenes=False,
+            include_thumbnail=False,
+            verify_after_pack=True,
+        ),
+    )
+    assert stats.archive_bytes < stats.source_bytes
+
+    with PackngArchive(arc_path) as arc:
+        assert arc.verify_all() == 4
+        scene = arc.manifest.scenes[0]
+        assert scene.base_layer.codec == "jxl-jpeg"
+        assert len(scene.layers) == 3
+        assert len(scene.controls) >= 1
+        comp = ArchiveCompositor(arc)
+        res = comp.resolve_selection(
+            0,
+            {g.group_id: g.options[-1].option_id for g in scene.controls},
+            lock_to_originals=True,
+        )
+        assert res.is_exact is True
+        assert res.matched_variant_index is not None
