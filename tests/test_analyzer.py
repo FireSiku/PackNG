@@ -1833,3 +1833,134 @@ def test_pack_end_to_end_story_overlay_blocks_factorize_cleanly(
             ("radio", 3),
             ("toggle", 2),
         ]
+
+
+def test_infer_scene_controls_absorbs_nested_refining_group_and_prunes_redundant_split() -> None:
+    """A subordinate group refining single options of a parent radio folds into the parent."""
+    from packng.analyzer import infer_scene_controls
+
+    # 2 bar states (0, 1) x 2 dot states (0, 1) x 4 badge states (None, Circle, Triangle, Square) = 16,
+    # plus 2 story-overlay frames (v16, v17) where v16 also carries shared_strap so shared_strap
+    # (9 vars != 4+4) survives composite-mask filtering and wins the primary badge clique.
+    # Circle(4), Triangle(4), and Square-bar-off(2) form a subordinate refining radio group
+    # that must fold into the badge radio group while pruning the redundant Square-bar-off split.
+    num_variants = 18
+
+    def bits(indices: list[int]) -> int:
+        m = 0
+        for i in indices:
+            m |= 1 << i
+        return m
+
+    bar_on = bits([v for v in range(16) if (v // 8) == 1])
+    bar_off = bits([v for v in range(16) if (v // 8) == 0]) | (1 << 16) | (1 << 17)
+    dot_on = bits([v for v in range(16) if ((v // 4) % 2) == 1])
+    badge_circle = bits([v for v in range(16) if (v % 4) == 1])
+    badge_tri = bits([v for v in range(16) if (v % 4) == 2])
+    badge_sq = bits([v for v in range(16) if (v % 4) == 3])
+    shared_strap = badge_circle | badge_tri | (1 << 16)  # 9 variants: wins primary clique
+    sq_bar_off = bits([v for v in range(16) if (v % 4) == 3 and (v // 8) == 0])
+
+    badge_box = BBox(100, 100, 120, 80)
+    bar_box = BBox(10, 10, 200, 40)
+    mask_counts = {
+        bar_on: 95_000,
+        bar_off: 90_000,
+        dot_on: 50_000,
+        shared_strap: 45_000,
+        badge_circle: 25_000,
+        badge_tri: 20_000,
+        badge_sq: 60_000,
+        sq_bar_off: 15_000,
+        (1 << 16): 400_000,
+        (1 << 17): 410_000,
+    }
+    mask_bboxes = {
+        bar_on: bar_box,
+        bar_off: bar_box,
+        dot_on: BBox(260, 10, 50, 50),
+        shared_strap: badge_box,
+        badge_circle: badge_box,
+        badge_tri: badge_box,
+        badge_sq: badge_box,
+        sq_bar_off: badge_box,
+        (1 << 16): BBox(0, 0, 320, 220),
+        (1 << 17): BBox(0, 0, 320, 220),
+    }
+    rels = [f"10_item_{i:02d}.png" for i in range(16)] + ["01_P1.png", "02_P2.png"]
+
+    controls = infer_scene_controls(num_variants, mask_counts, mask_bboxes, rels)
+    assert find_dependent_group_ids(num_variants, controls) == frozenset()
+    assert controls[0].label == "Story / Overlay"
+    assert len(controls[0].options) == 3  # None, P1, P2
+    # Subordinate refining radio must be absorbed -> 4 total groups (Story, Bar, Badge, Dot)
+    assert len(controls) == 4
+    badge_grp = next(c for c in controls[1:] if len(c.options) == 4)
+    assert sorted(len(o.support_variants) for o in badge_grp.options) == [4, 4, 5, 5]
+
+
+def test_infer_scene_controls_merges_witness_backed_option_splits_and_rejects_noise() -> None:
+    """Shared pixel witness merges cross-group tinted splits while rejecting tiny noise layers."""
+    from packng.analyzer import infer_scene_controls
+
+    # 3 background states (BG0, BG1, BG2) x 3 square states (None, Blue, Red) = 9
+    # Actually 2x3x2 = 12 variants:
+    #   bg_state in (0: Light, 1: Dark, 2: Warm) x sq_state in (0: None, 1: Blue, 2: Red) x dot in (0, 1) = 18
+    num_variants = 18
+
+    def bits(indices: list[int]) -> int:
+        m = 0
+        for i in indices:
+            m |= 1 << i
+        return m
+
+    bg_dark = bits([v for v in range(18) if (v // 6) == 1])
+    bg_warm = bits([v for v in range(18) if (v // 6) == 2])
+    dot_on = bits([v for v in range(18) if (v % 2) == 1])
+
+    # Blue square split across Dark (4 vars) and Warm (4 vars), plus a strong 35% shared witness
+    # Light has no Blue (only None and Red) so Light stays clean
+    blue_dark = bits([v for v in range(18) if (v // 6) == 1 and ((v // 2) % 3) == 1])
+    blue_warm = bits([v for v in range(18) if (v // 6) == 2 and ((v // 2) % 3) == 1])
+    blue_union = blue_dark | blue_warm
+    red_all = bits([v for v in range(18) if ((v // 2) % 3) == 2])
+
+    sq_box = BBox(120, 120, 100, 100)
+    mask_counts = {
+        bg_dark: 300_000,
+        bg_warm: 280_000,
+        dot_on: 40_000,
+        red_all: 38_000,
+        blue_dark: 55_000,
+        blue_warm: 65_000,
+        blue_union: 20_000,  # 20k / 55k = 36% >= 15% witness -> merges blue_dark + blue_warm!
+        # Tiny 1% noise witness between bg_dark and bg_warm must NOT merge them
+        (bg_dark | bg_warm): 1_000,
+    }
+    mask_bboxes = {
+        bg_dark: BBox(0, 0, 400, 400),
+        bg_warm: BBox(0, 0, 400, 400),
+        (bg_dark | bg_warm): BBox(0, 0, 400, 400),
+        dot_on: BBox(10, 10, 40, 40),
+        red_all: sq_box,
+        blue_dark: sq_box,
+        blue_warm: sq_box,
+        blue_union: sq_box,
+    }
+    rels = [f"geom_{i:02d}.png" for i in range(num_variants)]
+
+    controls = infer_scene_controls(num_variants, mask_counts, mask_bboxes, rels)
+    assert find_dependent_group_ids(num_variants, controls) == frozenset()
+    assert sorted((c.kind, len(c.options)) for c in controls) == [
+        ("radio", 3),
+        ("radio", 3),
+        ("toggle", 2),
+    ]
+    # Verify blue_dark and blue_warm merged into a single 4-variant option (2+2=4)
+    all_opt_masks = {
+        sum(1 << v for v in o.support_variants)
+        for c in controls
+        for o in c.options
+    }
+    assert blue_union in all_opt_masks
+    assert (bg_dark | bg_warm) not in all_opt_masks

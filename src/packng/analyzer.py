@@ -63,6 +63,7 @@ _DEDUPE_MAX_SIGNED_BLOCK: float = 8.0
 _DEDUPE_MAX_ASPECT_REL_DIFF: float = 0.02
 _DEDUPE_MIN_LOSSY_DIM: int = 128
 _DEDUPE_COARSE_GRID: int = 16
+_WITNESS_MERGE_MIN_PIXEL_RATIO: float = 0.15
 # Exact Holder upper bound on 16x16x3 squared L2 distance for any pair passing
 # _thumbs_pass_dedupe_screen (covers both RGB and mixed RGBA with safety margin).
 _DEDUPE_COARSE_MAX_DIST2: float = (
@@ -1786,12 +1787,24 @@ def infer_scene_controls(
         group_remainders,
         ctrl_ctx,
     )
+    essential_out = _absorb_nested_refining_groups(
+        num_variants,
+        essential_out,
+        group_remainders,
+        ctrl_ctx,
+    )
 
-    # Collapse small orthogonal-axis seam splits off base-baked remainder options
+    # Collapse small orthogonal-axis seam splits off base-baked remainder options,
+    # then merge option pairs backed by a shared physical witness layer.
     essential_out = _collapse_base_seam_options(
         num_variants,
         essential_out,
         group_remainders,
+        ctrl_ctx,
+    )
+    essential_out = _merge_witnessed_option_splits(
+        num_variants,
+        essential_out,
         ctrl_ctx,
     )
 
@@ -4731,6 +4744,166 @@ def _absorb_remainder_refining_groups(
     return work
 
 
+def _resolve_subordinate_default_mask(
+    s_masks: list[int], s_rem: int, mask_counts: dict[int, int]
+) -> int:
+    if s_rem != 0 and s_rem in s_masks:
+        return s_rem
+    zero_px = [m for m in s_masks if mask_counts.get(m, 0) == 0]
+    if len(zero_px) == 1:
+        return zero_px[0]
+    return max(s_masks, key=int.bit_count)
+
+
+def _build_refined_radio_group(
+    r_grp: ControlGroup, option_masks: list[int], ctx: _ControlContext
+) -> ControlGroup:
+    ordered = sorted(
+        option_masks,
+        key=lambda m: (0 if (m & ctx.anchor_bit) else 1, _lowest_bit(m)),
+    )
+    sibling_bbox = _union_bboxes(
+        [ctx.mask_bboxes[m] for m in ordered if m in ctx.mask_bboxes]
+    )
+    new_opts = _build_group_options(
+        option_masks=ordered,
+        has_default=True,
+        mask_bboxes=ctx.mask_bboxes,
+        fallback_bbox=sibling_bbox,
+        relative_paths=ctx.relative_paths,
+    )
+    kind = "toggle" if len(new_opts) == 2 else r_grp.kind
+    return ControlGroup(
+        group_id=r_grp.group_id,
+        label=r_grp.label,
+        kind=kind,
+        options=tuple(new_opts),
+    )
+
+
+def _absorb_nested_refining_groups(
+    num_variants: int,
+    groups: list[ControlGroup],
+    rem_masks: dict[str, int],
+    ctx: _ControlContext,
+) -> list[ControlGroup]:
+    """Fold a subordinate group whose explicit options each strictly refine one parent option."""
+    if len(groups) < 2:
+        return groups
+
+    mask_counts = ctx.mask_counts
+    mask_bboxes = ctx.mask_bboxes
+    fixed = list(ctx.fixed_groups)
+    work = list(groups)
+    active_rems = dict(rem_masks)
+    base_distinct = _count_group_signatures(num_variants, fixed + work)
+
+    absorbed = True
+    while absorbed and len(work) >= 2:
+        absorbed = False
+        for s_idx in range(len(work) - 1, -1, -1):
+            s_grp = work[s_idx]
+            s_masks = [_tuple_to_mask(o.support_variants) for o in s_grp.options]
+            s_rem = active_rems.get(s_grp.group_id, 0)
+            s_default = _resolve_subordinate_default_mask(s_masks, s_rem, mask_counts)
+            s_explicit = [m for m in s_masks if m != s_default]
+            if not s_explicit:
+                continue
+            s_px = sum(mask_counts.get(m, 0) for m in s_explicit)
+            s_bbox = _union_bboxes(
+                [mask_bboxes[m] for m in s_explicit if m in mask_bboxes]
+            )
+            if s_bbox is None:
+                continue
+
+            for r_idx, r_grp in enumerate(work):
+                if r_idx == s_idx or r_grp.kind != "radio":
+                    continue
+                r_masks = [_tuple_to_mask(o.support_variants) for o in r_grp.options]
+                r_rem = active_rems.get(r_grp.group_id, 0)
+                r_px = sum(mask_counts.get(m, 0) for m in r_masks if m != r_rem)
+                if s_px >= r_px:
+                    continue
+
+                parent_map: dict[int, list[int]] = {}
+                all_nested = True
+                for sm in s_explicit:
+                    owners = [rm for rm in r_masks if sm != rm and (rm & sm) == sm]
+                    if len(owners) != 1:
+                        all_nested = False
+                        break
+                    parent_map.setdefault(owners[0], []).append(sm)
+                if not all_nested or not parent_map:
+                    continue
+
+                r_bbox = _union_bboxes(
+                    [mask_bboxes[m] for m in r_masks if m in mask_bboxes]
+                )
+                if r_bbox is None or not _bboxes_spatially_related(s_bbox, r_bbox):
+                    continue
+
+                # Start with full exact refinement of every touched parent option.
+                new_r_masks: list[int] = []
+                tiny_leftovers: list[tuple[int, int]] = []
+                for rm in r_masks:
+                    children = parent_map.get(rm)
+                    if not children:
+                        new_r_masks.append(rm)
+                        continue
+                    leftover = rm
+                    for child in children:
+                        leftover &= ~child
+                    new_r_masks.extend(children)
+                    if leftover != 0:
+                        new_r_masks.append(leftover)
+                        if leftover.bit_count() == 1:
+                            largest_child = max(children, key=int.bit_count)
+                            tiny_leftovers.append((leftover, largest_child))
+
+                def _trial_with(masks: list[int]) -> list[ControlGroup]:
+                    cand = _build_refined_radio_group(r_grp, masks, ctx)
+                    return [
+                        cand if idx == r_idx else grp
+                        for idx, grp in enumerate(work)
+                        if idx != s_idx
+                    ]
+
+                if _count_group_signatures(num_variants, fixed + _trial_with(new_r_masks)) != base_distinct:
+                    continue
+
+                # Fold 1-variant leftovers into their largest sibling child when lossless.
+                for leftover, largest_child in tiny_leftovers:
+                    if leftover in new_r_masks and largest_child in new_r_masks:
+                        folded = [
+                            (largest_child | leftover) if m == largest_child else m
+                            for m in new_r_masks
+                            if m != leftover
+                        ]
+                        if _count_group_signatures(num_variants, fixed + _trial_with(folded)) == base_distinct:
+                            new_r_masks = folded
+
+                # Prune parent splits that other groups already disambiguate.
+                for rm in parent_map:
+                    sub = [m for m in new_r_masks if (rm & m) == m]
+                    if len(sub) <= 1:
+                        continue
+                    pruned = [rm] + [m for m in new_r_masks if m not in sub]
+                    if _count_group_signatures(num_variants, fixed + _trial_with(pruned)) == base_distinct:
+                        new_r_masks = pruned
+
+                work = _trial_with(new_r_masks)
+                if r_rem != 0 and r_rem in parent_map:
+                    rem_parts = [m for m in new_r_masks if (r_rem & m) == m]
+                    if rem_parts:
+                        active_rems[r_grp.group_id] = max(rem_parts, key=int.bit_count)
+                absorbed = True
+                break
+            if absorbed:
+                break
+
+    return work
+
+
 def _collapse_base_seam_options(
     num_variants: int,
     groups: list[ControlGroup],
@@ -4844,6 +5017,83 @@ def _collapse_base_seam_options(
                         changed = True
                         break
                 if changed:
+                    break
+
+    return work
+
+
+def _merge_witnessed_option_splits(
+    num_variants: int,
+    groups: list[ControlGroup],
+    ctx: _ControlContext,
+) -> list[ControlGroup]:
+    """Merge radio options separated by another group when a shared pixel witness exists."""
+    fixed = list(ctx.fixed_groups)
+    if len(groups) + len(fixed) < 2 or not groups:
+        return groups
+
+    mask_counts = ctx.mask_counts
+    mask_bboxes = ctx.mask_bboxes
+    work = list(groups)
+    base_distinct = _count_group_signatures(num_variants, fixed + work)
+
+    for g_idx, grp in enumerate(work):
+        if grp.kind != "radio" or len(grp.options) < 3:
+            continue
+
+        opt_masks = [_tuple_to_mask(o.support_variants) for o in grp.options]
+        other_groups_masks = [
+            [_tuple_to_mask(o.support_variants) for o in og.options]
+            for og in fixed
+        ] + [
+            [_tuple_to_mask(o.support_variants) for o in og.options]
+            for og_idx, og in enumerate(work)
+            if og_idx != g_idx
+        ]
+
+        changed = True
+        while changed and len(opt_masks) >= 3:
+            changed = False
+            candidates: list[tuple[float, int, int, int, int]] = []
+            for i, m_a in enumerate(opt_masks):
+                for m_b in opt_masks[i + 1 :]:
+                    merged = m_a | m_b
+                    w_px = mask_counts.get(merged, 0)
+                    mb = mask_bboxes.get(merged)
+                    if w_px <= 0 or mb is None:
+                        continue
+                    pa = mask_counts.get(m_a, 0)
+                    pb = mask_counts.get(m_b, 0)
+                    ref_px = min(pa, pb) if (pa > 0 and pb > 0) else max(pa, pb)
+                    if ref_px <= 0 or w_px < ref_px * _WITNESS_MERGE_MIN_PIXEL_RATIO:
+                        continue
+                    ba = mask_bboxes.get(m_a)
+                    bb = mask_bboxes.get(m_b)
+                    if ba is None and bb is None:
+                        continue
+                    if ba is not None and not _bboxes_spatially_related(mb, ba):
+                        continue
+                    if bb is not None and not _bboxes_spatially_related(mb, bb):
+                        continue
+                    separated = any(
+                        all(not ((m_a & om) and (m_b & om)) for om in og_masks)
+                        for og_masks in other_groups_masks
+                    )
+                    if not separated:
+                        continue
+                    candidates.append((w_px / ref_px, w_px, m_a, m_b, merged))
+
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, _, m_a, m_b, merged in candidates:
+                cand_masks = [merged] + [m for m in opt_masks if m not in (m_a, m_b)]
+                cand_grp = _build_refined_radio_group(grp, cand_masks, ctx)
+                trial = list(work)
+                trial[g_idx] = cand_grp
+                if _count_group_signatures(num_variants, fixed + trial) == base_distinct:
+                    work[g_idx] = cand_grp
+                    grp = cand_grp
+                    opt_masks = [_tuple_to_mask(o.support_variants) for o in cand_grp.options]
+                    changed = True
                     break
 
     return work
