@@ -1189,3 +1189,95 @@ def test_jxl_jpeg_fastpath_skips_fullres_delta_extraction_and_preserves_controls
         )
         assert res.is_exact is True
         assert res.matched_variant_index is not None
+
+
+def test_pack_inputs_pipelines_large_scene_factorization_and_encoding(
+    outputs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-scene large_idxs prefetch-factorizes Scene i+1 in background while encoding Scene i."""
+    import threading
+
+    import packng.analyzer as analyzer_mod
+    from packng.models import PackProgress, ProgressMonitor
+
+    src_dir = outputs_root / "ds_pipeline_large_scenes"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(51515)
+
+    # 3 distinct-resolution scenes, each with 4 variants (>2 -> all in large_idxs)
+    for s_idx, (w, h) in enumerate(((120, 120), (132, 120), (144, 120))):
+        sub = src_dir / f"scene_{s_idx + 1}"
+        sub.mkdir(parents=True, exist_ok=True)
+        bg = rng.integers(50, 200, size=(h, w, 3), dtype=np.uint8)
+        for v_idx in range(4):
+            frame = bg.copy()
+            if v_idx & 1:
+                frame[10:40, 10:40] = (220, 40, 40)
+            if v_idx & 2:
+                frame[60:95, 50:90] = (40, 120, 230)
+            Image.fromarray(frame, mode="RGB").save(sub / f"var_{v_idx + 1}.png")
+
+    orig_factorize = analyzer_mod.factorize_scene
+    main_tid = threading.get_ident()
+    factorize_tids: dict[str, int] = {}
+
+    def _tracking_factorize(
+        scene_input: object,
+        scene_id: str,
+        config: PackConfig,
+        pre_scan: object = None,
+        on_progress: object = None,
+    ) -> object:
+        factorize_tids[scene_id] = threading.get_ident()
+        return orig_factorize(
+            scene_input,  # type: ignore[arg-type]
+            scene_id,
+            config,
+            pre_scan=pre_scan,  # type: ignore[arg-type]
+            on_progress=on_progress,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(analyzer_mod, "factorize_scene", _tracking_factorize)
+
+    events: list[PackProgress] = []
+    monitor = ProgressMonitor(on_progress=events.append)
+    arc_pipelined = outputs_root / "pipeline_large_scenes_mt.packng"
+    stats_mt = pack_inputs(
+        [src_dir],
+        arc_pipelined,
+        PackConfig(
+            compression_level=3,
+            max_workers=4,
+            include_thumbnail=False,
+            verify_after_pack=True,
+        ),
+        monitor=monitor,
+    )
+    assert stats_mt.scene_count == 3
+    assert stats_mt.variant_count == 12
+    assert factorize_tids["S000"] == main_tid
+    assert factorize_tids["S001"] != main_tid
+    assert factorize_tids["S002"] != main_tid
+    assert any("Encoding layer" in e.message for e in events)
+
+    # Verify byte-identical manifest/scene structure vs single-threaded path
+    arc_single = outputs_root / "pipeline_large_scenes_st.packng"
+    stats_st = pack_inputs(
+        [src_dir],
+        arc_single,
+        PackConfig(
+            compression_level=3,
+            max_workers=1,
+            include_thumbnail=False,
+            verify_after_pack=True,
+        ),
+    )
+    assert stats_mt.layer_count == stats_st.layer_count
+    with PackngArchive(arc_pipelined) as a_mt, PackngArchive(arc_single) as a_st:
+        assert a_mt.verify_all() == 12
+        assert [s.scene_id for s in a_mt.manifest.scenes] == [
+            s.scene_id for s in a_st.manifest.scenes
+        ]
+        assert [len(s.controls) for s in a_mt.manifest.scenes] == [
+            len(s.controls) for s in a_st.manifest.scenes
+        ]

@@ -1445,10 +1445,157 @@ def pack_inputs(
                         writer, s_idx, emit_factorize=False
                     )
 
-            for s_idx in large_idxs:
-                _encode_single_scene_streaming(
-                    writer, s_idx, emit_factorize=True
+            if len(large_idxs) > 1 and total_workers > 1:
+                from packng.analyzer import factorize_scene
+
+                prefetch_workers = max(1, min(4, total_workers // 2))
+                prefetch_cfg = replace(
+                    cfg,
+                    max_workers=prefetch_workers,
+                    ram_budget_bytes=max(
+                        64 * 1024 * 1024, cfg.ram_budget_bytes // 2
+                    ),
                 )
+                cancel_only_cb = (
+                    (lambda _frac: monitor.check_cancelled())
+                    if monitor is not None
+                    else None
+                )
+
+                def _start_prefetch(
+                    pool: ThreadPoolExecutor, target_idx: int
+                ) -> tuple[_SceneWorkItem, Future[FactorizedScene]]:
+                    t_input, t_scan = scene_pairs[target_idx]
+                    scene_pairs[target_idx] = (t_input, None)
+                    work_item = _SceneWorkItem(
+                        scene_idx=target_idx,
+                        scene_input=t_input,
+                        pre_scan=t_scan,
+                    )
+                    fut = pool.submit(
+                        factorize_scene,
+                        t_input,
+                        f"S{target_idx:03d}",
+                        prefetch_cfg,
+                        t_scan,
+                        cancel_only_cb,
+                    )
+                    return work_item, fut
+
+                first_idx = large_idxs[0]
+                first_input, first_scan = scene_pairs[first_idx]
+                scene_pairs[first_idx] = (first_input, None)
+                cur_work = _SceneWorkItem(
+                    scene_idx=first_idx,
+                    scene_input=first_input,
+                    pre_scan=first_scan,
+                )
+                first_num = completed_scenes + 1
+                first_weight = len(first_input.images)
+                first_base_w = float(completed_work)
+                first_last_pct = -1
+
+                def _on_first_factorize(frac: float) -> None:
+                    nonlocal first_last_pct
+                    if monitor is None:
+                        return
+                    monitor.check_cancelled()
+                    clamped = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+                    pct = int(clamped * 100)
+                    if pct <= first_last_pct:
+                        return
+                    first_last_pct = pct
+                    _emit_encode(
+                        first_base_w + first_weight * (0.3 * clamped),
+                        pct,
+                        100,
+                        f"Scene {first_num}/{total_scenes} ({first_input.label}): "
+                        f"Factorizing {first_weight} variants",
+                        step_is_percent=True,
+                    )
+
+                cur_factorized: FactorizedScene | None = factorize_scene(
+                    first_input,
+                    f"S{first_idx:03d}",
+                    cfg,
+                    pre_scan=first_scan,
+                    on_progress=_on_first_factorize if monitor is not None else None,
+                )
+
+                next_pair: tuple[_SceneWorkItem, Future[FactorizedScene]] | None = None
+                with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                    try:
+                        for pos, s_idx in enumerate(large_idxs):
+                            if monitor is not None:
+                                monitor.check_cancelled()
+                            if pos + 1 < len(large_idxs):
+                                next_pair = _start_prefetch(
+                                    prefetch_pool, large_idxs[pos + 1]
+                                )
+                            else:
+                                next_pair = None
+
+                            s_input = cur_work.scene_input
+                            s_weight = len(s_input.images)
+                            scene_num = completed_scenes + 1
+                            base_work = float(completed_work)
+
+                            def _on_pipelined_layer(
+                                done_l: int,
+                                total_l: int,
+                                lbl: str = s_input.label,
+                                s_num: int = scene_num,
+                                weight: int = s_weight,
+                                start_w: float = base_work,
+                            ) -> None:
+                                layer_frac = done_l / max(1, total_l)
+                                _emit_encode(
+                                    start_w + weight * (0.3 + 0.7 * layer_frac),
+                                    done_l,
+                                    total_l,
+                                    f"Scene {s_num}/{total_scenes} ({lbl}): "
+                                    f"Encoding layer {done_l}/{total_l}",
+                                )
+
+                            assert cur_factorized is not None
+                            bundle = _encode_factorized_scene(
+                                cur_work,
+                                cur_factorized,
+                                cfg,
+                                on_layer=(
+                                    _on_pipelined_layer if monitor is not None else None
+                                ),
+                            )
+                            cur_factorized = None
+                            writer.add_scene(s_idx, bundle)
+                            del bundle
+                            completed_work += s_weight
+                            completed_scenes += 1
+
+                            if next_pair is not None:
+                                cur_work, next_fut = next_pair
+                                if not next_fut.done() and monitor is not None:
+                                    nxt_in = cur_work.scene_input
+                                    _emit_encode(
+                                        float(completed_work),
+                                        0,
+                                        100,
+                                        f"Scene {completed_scenes + 1}/{total_scenes} "
+                                        f"({nxt_in.label}): Factorizing "
+                                        f"{len(nxt_in.images)} variants",
+                                        step_is_percent=True,
+                                    )
+                                cur_factorized = next_fut.result()
+                                next_pair = None
+                    except BaseException:
+                        if next_pair is not None:
+                            next_pair[1].cancel()
+                        raise
+            else:
+                for s_idx in large_idxs:
+                    _encode_single_scene_streaming(
+                        writer, s_idx, emit_factorize=True
+                    )
 
             if monitor is not None:
                 monitor.emit(
@@ -2136,25 +2283,22 @@ def _try_encode_scene_jxl_jpeg(
     return encoded_all[0], encoded_all[1:], variant_layer_ids
 
 
-def _factorize_and_encode_scene(
-    scene_idx: int,
-    scene_input: SceneInput,
-    pre_scan: SceneScanResult | None,
+@dataclass(frozen=True, slots=True)
+class _SceneWorkItem:
+    scene_idx: int
+    scene_input: SceneInput
+    pre_scan: SceneScanResult | None
+
+
+def _encode_factorized_scene(
+    work: _SceneWorkItem,
+    factorized: FactorizedScene,
     config: PackConfig,
-    callbacks: _SceneEncodeCallbacks | None = None,
+    on_layer: Callable[[int, int], None] | None = None,
 ) -> _EncodedSceneBundle:
+    """Encode an already-factorized scene into compressed layers and metadata."""
     from packng.analyzer import factorize_scene
 
-    scene_id = f"S{scene_idx:03d}"
-    on_factorize = callbacks.on_factorize if callbacks is not None else None
-    on_layer = callbacks.on_layer if callbacks is not None else None
-    factorized = factorize_scene(
-        scene_input,
-        scene_id,
-        config,
-        pre_scan=pre_scan,
-        on_progress=on_factorize,
-    )
     all_jpeg = bool(factorized.variants) and all(
         v.source_format.upper() == "JPEG" for v in factorized.variants
     )
@@ -2186,11 +2330,10 @@ def _factorize_and_encode_scene(
             elif factorized.prefer_jxl_jpeg:
                 # Libjxl declined transcoding; run full-res pixel factorization.
                 factorized = factorize_scene(
-                    scene_input,
-                    scene_id,
+                    work.scene_input,
+                    f"S{work.scene_idx:03d}",
                     replace(config, jpeg_transcode=False),
-                    pre_scan=pre_scan,
-                    on_progress=on_factorize,
+                    pre_scan=work.pre_scan,
                 )
                 variant_layer_ids = factorized.variant_layer_ids
 
@@ -2217,7 +2360,7 @@ def _factorize_and_encode_scene(
 
     thumb_bytes = (
         _build_thumbnail_bytes(factorized)
-        if scene_idx == 0 and config.include_thumbnail
+        if work.scene_idx == 0 and config.include_thumbnail
         else None
     )
     return _EncodedSceneBundle(
@@ -2230,6 +2373,33 @@ def _factorize_and_encode_scene(
         variant_layer_ids=variant_layer_ids,
         controls=factorized.controls,
         thumb_bytes=thumb_bytes,
+    )
+
+
+def _factorize_and_encode_scene(
+    scene_idx: int,
+    scene_input: SceneInput,
+    pre_scan: SceneScanResult | None,
+    config: PackConfig,
+    callbacks: _SceneEncodeCallbacks | None = None,
+) -> _EncodedSceneBundle:
+    from packng.analyzer import factorize_scene
+
+    scene_id = f"S{scene_idx:03d}"
+    on_factorize = callbacks.on_factorize if callbacks is not None else None
+    on_layer = callbacks.on_layer if callbacks is not None else None
+    factorized = factorize_scene(
+        scene_input,
+        scene_id,
+        config,
+        pre_scan=pre_scan,
+        on_progress=on_factorize,
+    )
+    return _encode_factorized_scene(
+        _SceneWorkItem(scene_idx=scene_idx, scene_input=scene_input, pre_scan=pre_scan),
+        factorized,
+        config,
+        on_layer=on_layer,
     )
 
 
