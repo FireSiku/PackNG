@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QDir, QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QImage, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -55,6 +55,71 @@ from packng.viewer.compositor import ArchiveCompositor
 _REVIEW_PREVIEW_SIZE: int = 160
 _REVIEW_ZOOM_SIZE: int = 480
 _SCENE_NAMES_PAGE: int = -1
+_RAM_BUDGET_MIN_MIB: int = 256
+_RAM_BUDGET_MAX_MIB: int = 32768
+_RAM_BUDGET_STEP_MIB: int = 256
+
+
+def snap_ram_budget_mib(value: int) -> int:
+    """Snap a RAM budget in MiB to the nearest multiple of 256 within [256, 32768].
+
+    Args:
+        value: Raw integer MiB value entered by the user.
+
+    Returns:
+        Nearest multiple of 256 MiB clamped to ``[256, 32768]``.
+    """
+    snapped = ((value + (_RAM_BUDGET_STEP_MIB // 2)) // _RAM_BUDGET_STEP_MIB) * _RAM_BUDGET_STEP_MIB
+    return max(_RAM_BUDGET_MIN_MIB, min(_RAM_BUDGET_MAX_MIB, snapped))
+
+
+class _RamBudgetSpinBox(QSpinBox):
+    """RAM budget spinbox stepping and snapping cleanly to 256 MiB slices."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setRange(_RAM_BUDGET_MIN_MIB, _RAM_BUDGET_MAX_MIB)
+        self.setSingleStep(_RAM_BUDGET_STEP_MIB)
+        self.setSuffix(" MiB")
+        self.setValue(4096)
+        self.editingFinished.connect(self.snap_value)
+
+    def snap_value(self) -> int:
+        """Interpret pending text input and snap the current value to the nearest 256 MiB."""
+        self.interpretText()
+        snapped = snap_ram_budget_mib(int(self.value()))
+        if int(self.value()) != snapped:
+            self.setValue(snapped)
+        return snapped
+
+    def stepBy(self, steps: int) -> None:
+        """Step up or down to the next 256 MiB slice."""
+        if steps == 0:
+            return
+        self.interpretText()
+        current = int(self.value())
+        step = _RAM_BUDGET_STEP_MIB
+        rem = current % step
+        if rem == 0:
+            target = current + steps * step
+        elif steps > 0:
+            target = (current - rem + step) + (steps - 1) * step
+        else:
+            target = (current - rem) + (steps + 1) * step
+        self.setValue(max(_RAM_BUDGET_MIN_MIB, min(_RAM_BUDGET_MAX_MIB, target)))
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Treat unmodified Left/Right arrow keys as -256 / +256 MiB steps."""
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if event.key() == Qt.Key.Key_Left:
+                self.stepBy(-1)
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_Right:
+                self.stepBy(1)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 def _rgba_to_pixmap(rgba: np.ndarray) -> QPixmap:
@@ -132,9 +197,13 @@ class PackFolderDialog(QDialog):
         split_box.addWidget(self._auto_split_chk)
 
         self._split_subfolders_chk = QCheckBox(
-            "Force separate scenes per input subfolder", self
+            "Force input subfolders into separate packages", self
         )
         self._split_subfolders_chk.setChecked(False)
+        self._split_subfolders_chk.setToolTip(
+            "Pack each top-level subfolder into its own .packng archive "
+            "(nested subfolders stay inside their top-level folder's package)."
+        )
         split_box.addWidget(self._split_subfolders_chk)
 
         self._split_packages_chk = QCheckBox(
@@ -162,11 +231,14 @@ class PackFolderDialog(QDialog):
         self._review_after_chk.setChecked(True)
         base_form.addRow(self._review_after_chk)
 
-        self._ram_spin = QSpinBox(self)
-        self._ram_spin.setRange(64, 32768)
-        self._ram_spin.setSingleStep(512)
-        self._ram_spin.setSuffix(" MiB")
-        self._ram_spin.setValue(4096)
+        self._codec_combo = QComboBox(base_group)
+        self._codec_combo.addItem("Zstd-Filtered (Recommended)", "zstd-filtered")
+        self._codec_combo.addItem("PNG Layers (Universal)", "png")
+        self._codec_combo.addItem("JPEG XL Lossless (Max RGB Density)", "jxl-lossless")
+        self._codec_combo.currentIndexChanged.connect(self._on_codec_changed)
+        base_form.addRow("Layer Codec:", self._codec_combo)
+
+        self._ram_spin = _RamBudgetSpinBox(self)
         base_form.addRow("RAM Budget:", self._ram_spin)
         layout.addWidget(base_group)
 
@@ -197,13 +269,6 @@ class PackFolderDialog(QDialog):
         # Compression settings (Advanced)
         comp_group = QGroupBox("Compression", self._advanced_panel)
         comp_form = QFormLayout(comp_group)
-
-        self._codec_combo = QComboBox(comp_group)
-        self._codec_combo.addItem("Zstd-Filtered (Recommended)", "zstd-filtered")
-        self._codec_combo.addItem("PNG Layers (Universal)", "png")
-        self._codec_combo.addItem("JPEG XL Lossless (Max RGB Density)", "jxl-lossless")
-        self._codec_combo.currentIndexChanged.connect(self._on_codec_changed)
-        comp_form.addRow("Layer Codec:", self._codec_combo)
 
         self._level_spin = QSpinBox(comp_group)
         self._level_spin.setRange(1, 22)
@@ -325,6 +390,7 @@ class PackFolderDialog(QDialog):
             codec = "jxl-lossless"
         else:
             codec = "zstd-filtered"
+        ram_mib = self._ram_spin.snap_value()
         temp_text = self._temp_dir_edit.text().strip()
         return PackConfig(
             codec=codec,
@@ -334,7 +400,7 @@ class PackFolderDialog(QDialog):
             split_packages=self._split_packages_chk.isChecked(),
             scene_diff_threshold=float(self._diff_thr_spin.value()),
             scene_edge_threshold=float(self._edge_thr_spin.value()),
-            ram_budget_bytes=int(self._ram_spin.value()) * 1024 * 1024,
+            ram_budget_bytes=ram_mib * 1024 * 1024,
             include_thumbnail=self._thumb_chk.isChecked(),
             verify_after_pack=self._verify_chk.isChecked(),
             dedupe_exact=self._dedupe_exact_chk.isChecked(),
@@ -420,8 +486,13 @@ class PackFolderDialog(QDialog):
                 self, "Missing Output", "Please specify an output .packng path."
             )
             return
+        self._ram_spin.snap_value()
         out = self.output_archive_path
-        if not self._split_packages_chk.isChecked() and out.exists():
+        multi_pkg = (
+            self._split_packages_chk.isChecked()
+            or self._split_subfolders_chk.isChecked()
+        )
+        if not multi_pkg and out.exists():
             answer = QMessageBox.question(
                 self,
                 "Overwrite Archive?",

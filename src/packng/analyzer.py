@@ -266,6 +266,12 @@ class _ScannedResBucket:
     had_non_exact_drop: bool = False
 
 
+def _top_level_subfolder(relative_path: str) -> str:
+    """Return the first path component of a relative POSIX path, or '' for root files."""
+    norm = relative_path.replace("\\", "/")
+    return norm.split("/", 1)[0] if "/" in norm else ""
+
+
 def curate_and_partition_scenes(
     discovered: list[DiscoveredImage],
     config: PackConfig,
@@ -470,7 +476,7 @@ def curate_and_partition_scenes(
         bucket = scanned_buckets[res_key]
         for rec in bucket.records:
             folder_key = (
-                Path(rec.entry.relative_path).parent.as_posix()
+                _top_level_subfolder(rec.entry.relative_path)
                 if config.split_subfolders
                 else ""
             )
@@ -3347,7 +3353,7 @@ def _group_resolution_buckets(
     bucket_order: list[tuple[str, int, int]] = []
     for item in discovered:
         folder_key = (
-            Path(item.relative_path).parent.as_posix()
+            _top_level_subfolder(item.relative_path)
             if config.split_subfolders
             else ""
         )

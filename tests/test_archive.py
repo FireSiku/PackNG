@@ -1359,3 +1359,57 @@ def test_verify_all_parallelizes_jxl_jpeg_layers_with_single_jxl_thread_and_dete
         )
         with pytest.raises(ValueError, match="SHA-256 mismatch"):
             arc.verify_all()
+
+
+def test_pack_inputs_split_subfolders_groups_only_top_level_subfolders_into_packages(
+    outputs_root: Path,
+) -> None:
+    """split_subfolders=True packs each top-level subfolder (with nested children) into its own package."""
+    src_root = outputs_root / "ds_top_level_subfolder_pkgs"
+    alpha_root = src_root / "Alpha"
+    alpha_nested = alpha_root / "Alt"
+    beta_root = src_root / "Beta"
+    alpha_nested.mkdir(parents=True, exist_ok=True)
+    beta_root.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(62626)
+    base_a = rng.integers(40, 210, size=(96, 96, 3), dtype=np.uint8)
+    alt_a = base_a.copy()
+    alt_a[16:48, 16:48] = (220, 50, 50)
+    Image.fromarray(base_a, mode="RGB").save(alpha_root / "base.png")
+    Image.fromarray(alt_a, mode="RGB").save(alpha_nested / "red_square.png")
+
+    base_b = rng.integers(40, 210, size=(96, 96, 3), dtype=np.uint8)
+    alt_b = base_b.copy()
+    alt_b[40:80, 40:80] = (40, 120, 230)
+    Image.fromarray(base_b, mode="RGB").save(beta_root / "base.png")
+    Image.fromarray(alt_b, mode="RGB").save(beta_root / "blue_square.png")
+
+    out_dir = outputs_root / "top_level_subfolder_pkgs_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stats = pack_inputs(
+        [src_root],
+        out_dir / "collection.packng",
+        PackConfig(
+            compression_level=3,
+            split_subfolders=True,
+            include_thumbnail=False,
+            verify_after_pack=True,
+        ),
+    )
+
+    out_paths = [Path(p) for p in stats.output_paths]
+    assert sorted(p.name for p in out_paths) == ["Alpha.packng", "Beta.packng"]
+    assert stats.variant_count == 4
+
+    with PackngArchive(out_dir / "Alpha.packng") as arc_a:
+        assert arc_a.verify_all() == 2
+        assert len(arc_a.manifest.scenes) == 1
+        rels_a = sorted(v.relative_path for v in arc_a.manifest.scenes[0].variants)
+        assert rels_a == ["Alt/red_square.png", "base.png"]
+
+    with PackngArchive(out_dir / "Beta.packng") as arc_b:
+        assert arc_b.verify_all() == 2
+        assert len(arc_b.manifest.scenes) == 1
+        rels_b = sorted(v.relative_path for v in arc_b.manifest.scenes[0].variants)
+        assert rels_b == ["base.png", "blue_square.png"]

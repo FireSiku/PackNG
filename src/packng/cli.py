@@ -225,7 +225,7 @@ def _add_pack_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--split-subfolders",
         action="store_true",
-        help="Force separate root scenes per input subfolder.",
+        help="Pack each top-level input subfolder into its own separate .packng package.",
     )
     parser.add_argument(
         "--split-packages",
@@ -320,7 +320,7 @@ def _config_from_args(args: argparse.Namespace) -> PackConfig:
 def _cmd_pack(args: argparse.Namespace) -> int:
     cfg = _config_from_args(args)
     stats = pack_inputs(args.inputs, args.output, config=cfg)
-    if cfg.split_packages:
+    if cfg.split_packages or cfg.split_subfolders:
         print(
             f"Packed {stats.variant_count} variant(s) into {len(stats.output_paths)} "
             f"package(s) ({stats.layer_count} layers) in {stats.elapsed_seconds:.2f}s"

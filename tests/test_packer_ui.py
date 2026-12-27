@@ -168,12 +168,52 @@ def test_pack_folder_dialog_cli_parity_and_codec_switching(
             else "F:/Projects/PackNG/test.packng"
         )
 
-        # Advanced section starts collapsed and expands cleanly on toggle
+        # Advanced section starts collapsed; Layer Codec is visible above the fold
+        # while Compression Level remains inside Advanced Settings.
         assert dlg._advanced_panel.isHidden() is True
+        assert dlg._codec_combo.isHidden() is False
+        assert dlg._advanced_panel.isAncestorOf(dlg._codec_combo) is False
+        assert dlg._advanced_panel.isAncestorOf(dlg._level_spin) is True
+        assert dlg._split_subfolders_chk.text() == (
+            "Force input subfolders into separate packages"
+        )
         assert dlg._advanced_toggle_btn.text().startswith(">")
         dlg._advanced_toggle_btn.setChecked(True)
         assert dlg._advanced_panel.isHidden() is False
         assert dlg._advanced_toggle_btn.text().startswith("v")
+
+        # RAM budget steps by 256 MiB (including Left/Right keys) and snaps typed values
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QKeyEvent
+
+        assert dlg._ram_spin.singleStep() == 256
+        assert dlg._ram_spin.minimum() == 256
+        dlg._ram_spin.setValue(1000)
+        dlg._ram_spin.editingFinished.emit()
+        assert dlg._ram_spin.value() == 1024
+
+        dlg._ram_spin.setValue(383)
+        dlg._ram_spin.snap_value()
+        assert dlg._ram_spin.value() == 256
+
+        dlg._ram_spin.setValue(384)
+        dlg._ram_spin.snap_value()
+        assert dlg._ram_spin.value() == 512
+
+        dlg._ram_spin.setValue(4096)
+        dlg._ram_spin.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier)
+        )
+        assert dlg._ram_spin.value() == 3840
+        dlg._ram_spin.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier)
+        )
+        assert dlg._ram_spin.value() == 4096
+
+        # Typed unsnapped value still snaps inside build_config()
+        dlg._ram_spin.setValue(4000)
+        assert dlg.build_config().ram_budget_bytes == 4096 * 1024 * 1024
+        dlg._ram_spin.setValue(4096)
 
         default_cfg = dlg.build_config()
         assert default_cfg.codec == "zstd-filtered"

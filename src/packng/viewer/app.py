@@ -3437,7 +3437,7 @@ class PackngViewerWindow(QMainWindow):
         if self._archive is not None and (
             self._archive.path.resolve() == out_path.resolve()
             or (
-                cfg.split_packages
+                (cfg.split_packages or cfg.split_subfolders)
                 and self._archive.path.resolve().parent == out_path.resolve().parent
             )
         ):
@@ -3469,7 +3469,7 @@ class PackngViewerWindow(QMainWindow):
             else [out_path]
         )
         if stats is not None:
-            if cfg.split_packages:
+            if cfg.split_packages or cfg.split_subfolders:
                 summary = (
                     f"Saved {len(created_paths)} package(s) ({stats.variant_count} variants): "
                     f"{stats.source_bytes / 1e6:.2f} MB -> "

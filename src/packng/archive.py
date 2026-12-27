@@ -1213,6 +1213,188 @@ def _pack_split_packages(
     )
 
 
+def _top_level_subfolder_key(relative_path: str) -> str:
+    norm = relative_path.replace("\\", "/")
+    return norm.split("/", 1)[0] if "/" in norm else ""
+
+
+def _strip_top_level_prefix(img: DiscoveredImage, top_folder: str) -> DiscoveredImage:
+    if not top_folder:
+        return img
+    prefix = f"{top_folder}/"
+    rel = img.relative_path.replace("\\", "/")
+    stripped = rel[len(prefix) :] if rel.startswith(prefix) else rel
+    return replace(img, relative_path=stripped)
+
+
+def _pack_split_subfolder_packages(
+    discovered: list[DiscoveredImage],
+    skipped: int,
+    output_path: Path,
+    cfg: PackConfig,
+    monitor: ProgressMonitor | None = None,
+) -> PackStats:
+    """Pack each top-level input subfolder into its own .packng archive."""
+    t0 = time.perf_counter()
+    buckets: dict[str, list[DiscoveredImage]] = defaultdict(list)
+    order: list[str] = []
+    for img in discovered:
+        key = _top_level_subfolder_key(img.relative_path)
+        if key not in buckets:
+            order.append(key)
+        buckets[key].append(img)
+
+    if len(order) == 1 and order[0] == "":
+        return _pack_discovered_images(
+            discovered,
+            skipped,
+            output_path,
+            replace(cfg, split_subfolders=False),
+            monitor=monitor,
+        )
+
+    out_dir = output_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fallback_stem = _sanitize_filename_stem(output_path.stem) or "archive"
+
+    raw_stems = [
+        (_sanitize_filename_stem(top) or fallback_stem) if top else fallback_stem
+        for top in order
+    ]
+    used: set[str] = set()
+    counters: dict[str, int] = defaultdict(int)
+    pkg_stems: list[str] = []
+    for stem in raw_stems:
+        key = stem.casefold()
+        if key not in used:
+            used.add(key)
+            pkg_stems.append(stem)
+            continue
+        while True:
+            counters[key] += 1
+            numbered = f"{stem} - {counters[key] + 1}"
+            n_key = numbered.casefold()
+            if n_key not in used:
+                used.add(n_key)
+                pkg_stems.append(numbered)
+                break
+
+    sub_cfg = replace(cfg, split_subfolders=False)
+    total_imgs = max(1, len(discovered))
+    done_imgs = 0
+
+    total_scenes = 0
+    total_variants = 0
+    total_layers = 0
+    total_source_bytes = 0
+    total_archive_bytes = 0
+    all_curated: list[CuratedDuplicate] = []
+    all_output_paths: list[str] = []
+
+    for pkg_idx, (top_folder, stem) in enumerate(zip(order, pkg_stems), start=1):
+        if monitor is not None:
+            monitor.check_cancelled()
+        raw_group = buckets[top_folder]
+        group_imgs = [
+            _strip_top_level_prefix(img, top_folder) for img in raw_group
+        ]
+        pkg_path = out_dir / f"{stem}.packng"
+        weight = len(group_imgs)
+        span_lo = 30 + int((done_imgs / total_imgs) * 960)
+        span_hi = 30 + int(((done_imgs + weight) / total_imgs) * 960)
+        label = top_folder or fallback_stem
+
+        sub_monitor: ProgressMonitor | None = None
+        if monitor is not None:
+            def _make_forwarder(
+                lo: int = span_lo,
+                hi: int = span_hi,
+                p_idx: int = pkg_idx,
+                p_tot: int = len(order),
+                lbl: str = label,
+            ) -> Callable[[PackProgress], None]:
+                def _forward(prog: PackProgress) -> None:
+                    frac = (
+                        prog.overall_done / max(1, prog.overall_total)
+                        if prog.overall_total > 0
+                        else 0.0
+                    )
+                    scaled = lo + int(min(1.0, max(0.0, frac)) * max(1, hi - lo))
+                    monitor.emit(
+                        PackProgress(
+                            overall_done=scaled,
+                            overall_total=1000,
+                            step_done=prog.step_done,
+                            step_total=prog.step_total,
+                            phase=f"Package {p_idx}/{p_tot} ({lbl}): {prog.phase}",
+                            message=prog.message,
+                            step_is_percent=prog.step_is_percent,
+                        )
+                    )
+
+                return _forward
+
+            sub_monitor = ProgressMonitor(
+                on_progress=_make_forwarder(),
+                cancel_event=monitor.cancel_event,
+            )
+
+        sub_stats = _pack_discovered_images(
+            group_imgs,
+            0,
+            pkg_path,
+            sub_cfg,
+            monitor=sub_monitor,
+        )
+        total_scenes += sub_stats.scene_count
+        total_variants += sub_stats.variant_count
+        total_layers += sub_stats.layer_count
+        total_source_bytes += sub_stats.source_bytes
+        total_archive_bytes += sub_stats.archive_bytes
+        all_curated.extend(sub_stats.curated_duplicates)
+        all_output_paths.extend(sub_stats.output_paths)
+        done_imgs += weight
+
+    if monitor is not None:
+        monitor.emit(
+            PackProgress(
+                overall_done=1000,
+                overall_total=1000,
+                step_done=len(all_output_paths),
+                step_total=max(1, len(all_output_paths)),
+                phase="Complete",
+                message=f"Saved {len(all_output_paths)} package(s) in {out_dir.name}",
+            )
+        )
+
+    elapsed = time.perf_counter() - t0
+    regression = total_archive_bytes >= total_source_bytes
+    warning_msg: str | None = None
+    if regression:
+        warning_msg = (
+            f"Size regression: total packages ({total_archive_bytes:,} B) >= "
+            f"source ({total_source_bytes:,} B). Common on small lossy JPEG sets or "
+            f"unrelated images."
+        )
+        logger.warning("%s", warning_msg)
+        if cfg.fail_on_regression:
+            raise RuntimeError(warning_msg)
+
+    return PackStats(
+        scene_count=total_scenes,
+        variant_count=total_variants,
+        layer_count=total_layers,
+        skipped_non_images=skipped,
+        source_bytes=total_source_bytes,
+        archive_bytes=total_archive_bytes,
+        elapsed_seconds=elapsed,
+        size_regression=regression,
+        warning_message=warning_msg,
+        curated_duplicates=tuple(all_curated),
+        output_paths=tuple(all_output_paths),
+    )
+
+
 def pack_inputs(
     inputs: list[Path],
     output_path: Path,
@@ -1234,9 +1416,6 @@ def pack_inputs(
         RuntimeError: If self-verification fails or fail_on_regression triggers.
         PackCancelledError: If cancellation was requested via ``monitor``.
     """
-    t0 = time.perf_counter()
-    from packng.analyzer import curate_and_partition_scenes
-
     cfg = config if config is not None else PackConfig()
     if monitor is not None:
         monitor.emit(
@@ -1261,6 +1440,25 @@ def pack_inputs(
                 message=f"Found {len(discovered)} image(s) ({skipped} non-image skipped)",
             )
         )
+    if cfg.split_subfolders:
+        return _pack_split_subfolder_packages(
+            discovered, skipped, output_path, cfg, monitor=monitor
+        )
+    return _pack_discovered_images(
+        discovered, skipped, output_path, cfg, monitor=monitor
+    )
+
+
+def _pack_discovered_images(
+    discovered: list[DiscoveredImage],
+    skipped: int,
+    output_path: Path,
+    cfg: PackConfig,
+    monitor: ProgressMonitor | None = None,
+) -> PackStats:
+    t0 = time.perf_counter()
+    from packng.analyzer import curate_and_partition_scenes
+
     scene_pairs, curated = curate_and_partition_scenes(
         discovered, cfg, monitor=monitor
     )
