@@ -527,16 +527,59 @@ class PackngArchive:
 
         _emit_verify(f"Verifying {total_variants} variant(s) across {len(self.manifest.scenes)} scene(s)...")
         max_workers = max(1, min(16, os.cpu_count() or 1))
+        jxl_jpeg_scenes = [
+            sc for sc in self.manifest.scenes if _is_pure_jxl_jpeg_scene(sc)
+        ]
+        other_scenes = [
+            sc for sc in self.manifest.scenes if not _is_pure_jxl_jpeg_scene(sc)
+        ]
         small_scenes = [
             sc
-            for sc in self.manifest.scenes
+            for sc in other_scenes
             if len(sc.variants) <= 2 and len(sc.layers) <= 2
         ]
         large_scenes = [
             sc
-            for sc in self.manifest.scenes
+            for sc in other_scenes
             if not (len(sc.variants) <= 2 and len(sc.layers) <= 2)
         ]
+
+        if jxl_jpeg_scenes:
+            jxl_refs: list[tuple[str, VariantSpec, LayerSpec]] = []
+            for sc in jxl_jpeg_scenes:
+                sc_lmap = sc.layer_map()
+                for variant in sc.variants:
+                    lyr = (
+                        sc_lmap[variant.layer_ids[0]]
+                        if variant.layer_ids
+                        else sc.base_layer
+                    )
+                    jxl_refs.append((sc.scene_id, variant, lyr))
+
+            if len(jxl_refs) > 1 and max_workers > 1:
+                batch_workers = min(max_workers, len(jxl_refs))
+                with ThreadPoolExecutor(max_workers=batch_workers) as pool:
+                    for start in range(0, len(jxl_refs), batch_workers):
+                        if monitor is not None:
+                            monitor.check_cancelled()
+                        batch_refs = jxl_refs[start : start + batch_workers]
+                        raw_jxl_batch = [
+                            (sid, var, lyr, self.read_layer_payloads(lyr)[0])
+                            for sid, var, lyr in batch_refs
+                        ]
+                        for count_v in pool.map(
+                            _verify_jxl_jpeg_variant_payload, raw_jxl_batch
+                        ):
+                            verified += count_v
+                        _emit_verify(f"Verified {verified}/{total_variants} variants")
+            else:
+                for sid, var, lyr in jxl_refs:
+                    if monitor is not None:
+                        monitor.check_cancelled()
+                    verified += _verify_jxl_jpeg_variant_payload(
+                        (sid, var, lyr, self.read_layer_payloads(lyr)[0])
+                    )
+                    _emit_verify(f"Verified {verified}/{total_variants} variants")
 
         if len(small_scenes) > 2 and max_workers > 1:
             batch_workers = min(max_workers, len(small_scenes))
@@ -560,7 +603,7 @@ class PackngArchive:
                         verified += count_v
                     _emit_verify(f"Verified {verified}/{total_variants} variants")
         else:
-            large_scenes = list(self.manifest.scenes)
+            large_scenes = list(other_scenes)
 
         for scene in large_scenes:
             if monitor is not None:
@@ -584,10 +627,13 @@ class PackngArchive:
                 )
 
             decoded_layers: dict[str, CompactDecodedLayer] = {}
+            # Only large jxl-lossless layers benefit from libjxl's internal thread pool;
+            # jxl-jpeg also runs single-threaded Pillow JPEG decoding, so always route
+            # jxl-jpeg through the outer ThreadPoolExecutor with jxl_threads=1.
             mt_jxl_items = [
                 it
                 for it in raw_items
-                if it[0].codec in ("jxl-lossless", "jxl-jpeg")
+                if it[0].codec == "jxl-lossless"
                 and (
                     it[0].bbox.area >= JXL_LARGE_LAYER_AREA
                     or len(raw_items) <= 2
@@ -597,7 +643,7 @@ class PackngArchive:
                 it
                 for it in raw_items
                 if not (
-                    it[0].codec in ("jxl-lossless", "jxl-jpeg")
+                    it[0].codec == "jxl-lossless"
                     and (
                         it[0].bbox.area >= JXL_LARGE_LAYER_AREA
                         or len(raw_items) <= 2
@@ -2125,6 +2171,37 @@ def export_ora(
         raise
 
     return warnings
+
+
+def _is_pure_jxl_jpeg_scene(scene: SceneSpec) -> bool:
+    """Return True when every variant maps directly to one full-canvas jxl-jpeg layer."""
+    if scene.base_layer.codec != "jxl-jpeg" or scene.base_layer.mode != "opaque":
+        return False
+    full_bbox = BBox(0, 0, scene.canvas.width, scene.canvas.height)
+    if scene.base_layer.bbox != full_bbox:
+        return False
+    if any(
+        lyr.codec != "jxl-jpeg" or lyr.mode != "opaque" or lyr.bbox != full_bbox
+        for lyr in scene.layers
+    ):
+        return False
+    return all(len(v.layer_ids) <= 1 for v in scene.variants)
+
+
+def _verify_jxl_jpeg_variant_payload(
+    item: tuple[str, VariantSpec, LayerSpec, bytes],
+) -> int:
+    scene_id, variant, layer, payload = item
+    pixels, _ = decode_layer_pixels(layer, payload, None, jxl_threads=1)
+    export_arr = convert_canvas_to_export_mode(pixels, variant.export_mode)
+    digest = compute_pixel_sha256(export_arr)
+    if digest != variant.pixel_sha256:
+        raise ValueError(
+            f"SHA-256 mismatch in scene {scene_id} variant "
+            f"{variant.variant_id} ({variant.relative_path}): "
+            f"expected {variant.pixel_sha256}, got {digest}"
+        )
+    return 1
 
 
 def _verify_scene_variant(

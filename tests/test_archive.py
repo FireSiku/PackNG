@@ -1281,3 +1281,81 @@ def test_pack_inputs_pipelines_large_scene_factorization_and_encoding(
         assert [len(s.controls) for s in a_mt.manifest.scenes] == [
             len(s.controls) for s in a_st.manifest.scenes
         ]
+
+
+def test_verify_all_parallelizes_jxl_jpeg_layers_with_single_jxl_thread_and_detects_mismatch(
+    outputs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify_all() decodes jxl-jpeg variants in parallel with jxl_threads=1 and checks SHA-256."""
+    import threading
+    from dataclasses import replace
+
+    import packng.archive as archive_mod
+
+    src_dir = outputs_root / "ds_verify_jxl_jpeg_parallel"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(70707)
+
+    # 2 distinct-resolution regressing multi-variant JPEG scenes (4 variants each = 8 total)
+    for s_idx, (w, h) in enumerate(((256, 256), (272, 256))):
+        sub = src_dir / f"set_{s_idx + 1}"
+        sub.mkdir(parents=True, exist_ok=True)
+        bg = rng.integers(35, 220, size=(h, w, 3), dtype=np.uint8)
+        for v_idx in range(4):
+            frame = bg.copy()
+            frame[20:80, 20 + v_idx * 45 : 60 + v_idx * 45] = (
+                220 - v_idx * 40,
+                70 + v_idx * 30,
+                190,
+            )
+            noise = rng.integers(-6, 7, size=frame.shape, dtype=np.int16)
+            noisy = np.clip(frame.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+            Image.fromarray(noisy, mode="RGB").save(
+                sub / f"v_{v_idx + 1}.jpg", format="JPEG", quality=70
+            )
+
+    arc_path = outputs_root / "verify_jxl_jpeg_parallel.packng"
+    pack_inputs(
+        [src_dir],
+        arc_path,
+        PackConfig(
+            compression_level=6,
+            auto_split_scenes=False,
+            include_thumbnail=False,
+            verify_after_pack=True,
+        ),
+    )
+
+    orig_decode = archive_mod.decode_layer_pixels
+    recorded_threads: list[int] = []
+    recorded_tids: set[int] = set()
+    main_tid = threading.get_ident()
+
+    def _spy_decode(
+        layer: object,
+        payload: bytes,
+        mask_bytes: bytes | None = None,
+        jxl_threads: int = 0,
+    ) -> object:
+        recorded_threads.append(jxl_threads)
+        recorded_tids.add(threading.get_ident())
+        return orig_decode(layer, payload, mask_bytes, jxl_threads=jxl_threads)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(archive_mod, "decode_layer_pixels", _spy_decode)
+
+    with PackngArchive(arc_path) as arc:
+        assert all(s.base_layer.codec == "jxl-jpeg" for s in arc.manifest.scenes)
+        assert arc.verify_all() == 8
+        assert len(recorded_threads) == 8
+        assert all(t == 1 for t in recorded_threads)
+        assert any(tid != main_tid for tid in recorded_tids)
+
+        # Tamper one variant's expected digest and confirm SHA-256 mismatch is raised
+        s0 = arc.manifest.scenes[0]
+        bad_v0 = replace(s0.variants[0], pixel_sha256="0" * 64)
+        bad_s0 = replace(s0, variants=(bad_v0, *s0.variants[1:]))
+        arc.manifest = replace(
+            arc.manifest, scenes=(bad_s0, *arc.manifest.scenes[1:])
+        )
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            arc.verify_all()
